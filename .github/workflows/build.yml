@@ -1,0 +1,32 @@
+name: Build VST3 Plugin
+
+on:
+push:
+branches: [ main, master ]
+workflow_dispatch:
+
+jobs:
+build:
+strategy:
+fail-fast: false
+matrix:
+os: [windows-latest, macos-latest]
+
+runs-on: ${{ matrix.os }}
+
+steps:
+  - name: Checkout Repository
+    uses: actions/checkout@v4
+
+  - name: Configure CMake
+    run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+  - name: Build VST3 (Release)
+    run: cmake --build build --config Release --target LunaticToneMachine_VST3 --parallel
+
+  - name: Upload VST3 Artifact
+    uses: actions/upload-artifact@v4
+    with:
+      name: LunaticToneMachine-VST3-${{ matrix.os }}
+      path: build/**/VST3/*.vst3
+      if-no-files-found: error
