@@ -1163,7 +1163,7 @@ struct TriodeStage
         const double vNorm   = vg / hRoom;
         const double dynAsym = static_cast<double>(asym) + static_cast<double>(cathBiasV) * 0.14;
         const double shifted = vNorm + dynAsym * vNorm * vNorm;
-        const double plate   = hRoom * (static_cast<double>(adaaPlate.process(shifted, 0.24))
+        const double plate   = hRoom * (static_cast<double>(adaaPlate.process(shifted, 0.08))
                                         - dynAsym * 0.18 * std::tanh(vNorm * vNorm));
 
         // Update Dynamic Cathode Bias Shift (only wakes up on real musical overdrive > 0.38)
@@ -1751,7 +1751,7 @@ public:
 
         // C2-smooth beam-tetrode knee & constructive warm H2 harmonic asymmetry:
         // UL: linear knee 0.48 (hi-fi punch) | PENT: 0.16 (raw 150W) | 6L6: 0.00 (syrupy soft-knee + lush warm H2)
-        const double kneeT    = 0.480 * wUL + 0.260 * wPent + 0.140 * w6L6;
+        const double kneeT    = 0.460 * wUL + 0.140 * wPent + 0.060 * w6L6;
         const double kPosGain = 1.045 * wUL + 1.085 * wPent + 0.860 * w6L6;
         const double kNegGain = 0.960 * wUL + 0.930 * wPent + 1.220 * w6L6;
 
