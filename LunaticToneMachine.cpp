@@ -1112,10 +1112,10 @@ struct AmpParams
     float middle     = 5.0f;
     float bass       = 5.5f;
     int   highFilter = 3;
-    int   lowFilter  = 6;
+    int   lowFilter  = 9;
     float master     = 6.0f;
     float presence   = 4.0f;
-    int   powerMode  = 0;     // 0 = 150W 6550A UL, 1 = 150W 6550A Pentode, 2 = 100W 6L6GC (#002 Voice)
+    int   powerMode  = 1;     // 0 = 150W 6550A UL, 1 = 150W 6550A Pentode (#007), 2 = 100W 6L6GC (#002)
 };
 
 // High-B+ 12AX7 Triode Stage (3-Iter NR ZDF + ADAA-1 + Dynamic Miller LPF + Dynamic Cathode Bias Shift)
@@ -1320,7 +1320,7 @@ struct TriodeStage
         if (enableBlocking)
         {
             const double gridCurrent = std::max(0.0, vIn - vg);
-            const float  capTarget   = static_cast<float>(gridCurrent * 0.50);
+            const float  capTarget   = static_cast<float>(gridCurrent * 0.22);
             const float  coeff       = (capTarget > gridCapV) ? atk : rel;
             gridCapV = coeff * gridCapV + (1.0f - coeff) * capTarget;
         }
@@ -1501,8 +1501,8 @@ public:
         if (forceUpdate || p.lowFilter != last.lowFilter)
         {
             // Authentic 11-step Low Filter contour (step 6 = flat 0 dB, 1..5 tight cut, 7..11 warm authority)
-            static constexpr std::array<double, 11> lowDb { -6.0, -4.8, -3.6, -2.4, -1.2, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0 };
-            static constexpr std::array<double, 11> lowFc { 155., 142., 130., 120., 112., 105., 98., 92., 86., 82., 78. };
+            static constexpr std::array<double, 11> lowDb { -7.5, -6.5, -5.5, -4.5, -3.5, -2.5, -1.6, -0.8, 0.0, 0.6, 1.2 };
+            static constexpr std::array<double, 11> lowFc { 175., 160., 148., 136., 126., 118., 110., 104., 98., 92., 86. };
             const size_t idx = static_cast<size_t>(std::clamp(p.lowFilter - 1, 0, 10));
             lowStepShelf.setTarget(CytomicSVF::Mode::LowShelf, lowFc[idx], 0.70, lowDb[idx], forceUpdate);
         }
@@ -1637,7 +1637,7 @@ public:
             const float v1bDrive  = 1.32f + 0.62f * m6;
             const float v1bHead   = 3.10f - 1.30f * m6;
             const float v1bAsym   = 0.048f + 0.082f * m6;
-            const float v1bGrid   = 1.85f - 0.85f * m6;
+            const float v1bGrid   = 2.25f - 1.15f * m6;
             const float v1bScale  = 1.18f - 0.42f * m6;
 
             const float v1bIn  = x - v1bFbState * lnfbDepth;
@@ -1715,18 +1715,18 @@ public:
 
         ulScreenLPF.prepare(fs, 16500.0, false);
         otFluxLPF.prepare(fs, 95.0, false);
-        otHfLeakLPF.prepare(fs, 18500.0, false);
+        otHfLeakLPF.prepare(fs, 16000.0, false);
         otSubTightHPF.prepare(fs, 24.0, true);
         outDcBlock.prepare(fs, 8.0, true);
 
         ulResPeak.prepare(fs);
-        ulResPeak.setTarget(CytomicSVF::Mode::Bell, 96.0, 1.45, 2.5, true);
+        ulResPeak.setTarget(CytomicSVF::Mode::Bell, 96.0, 1.45, 3.2, true);
         ulMidDip.prepare(fs);
         ulMidDip.setTarget(CytomicSVF::Mode::Bell, 380.0, 1.15, -0.8, true);
         ulInductance.prepare(fs);
-        ulInductance.setTarget(CytomicSVF::Mode::HighShelf, 4000.0, 0.707, 0.85, true);
+        ulInductance.setTarget(CytomicSVF::Mode::Bell, 3200.0, 0.80, 1.65, true);
 
-        // Wideband GNFB LPF for generous phase margin across all sample rates
+        // Wideband GNFB LPF for generous ultrasonic phase/gain margin (GM > 7 dB)
         gnfbLPF.prepare(fs, std::min(42000.0, fs * 0.35), false);
         gnfbPresenceCut.prepare(fs);
 
@@ -1818,19 +1818,19 @@ public:
             const double pr = std::clamp(static_cast<double>(p.presence) * 0.1, 0.0, 1.0);
             gnfbPresenceCut.setTarget(CytomicSVF::Mode::HighShelf, 2150.0, 0.70, -pr * 11.2, forceUpdate);
 
-            // Reactive 4x12 speaker impedance + OT bandwidth per topology
+            // Reactive 4x12 speaker impedance (Bell inductance preserves ultrasonic GNFB gain margin)
             const double resHz   = (mode == 2) ? 98.0  : 96.0;
             const double resDb   = (mode == 0) ? 2.5   : (mode == 1 ? 3.2  : 3.6);
             const double midDb   = (mode == 2) ? -0.35 : -0.80;
-            const double indHz   = (mode == 0) ? 4000. : (mode == 1 ? 3800. : 3450.);
-            const double indDb   = (mode == 0) ? 0.85  : (mode == 1 ? 1.45 : 1.65);
+            const double indHz   = (mode == 0) ? 3400. : (mode == 1 ? 3200. : 2900.);
+            const double indDb   = (mode == 0) ? 1.15  : (mode == 1 ? 1.65 : 1.85);
 
             ulResPeak.setTarget(CytomicSVF::Mode::Bell, resHz, 1.45, resDb, forceUpdate);
             ulMidDip.setTarget(CytomicSVF::Mode::Bell, 380.0, 1.15, midDb, forceUpdate);
-            ulInductance.setTarget(CytomicSVF::Mode::HighShelf, indHz, 0.707, indDb, forceUpdate);
+            ulInductance.setTarget(CytomicSVF::Mode::Bell, indHz, 0.80, indDb, forceUpdate);
 
             otSubTightHPF.setCutoff((mode == 2) ? 38.0 : 24.0, forceUpdate);
-            otHfLeakLPF.setCutoff((mode == 2) ? 13500.0 : 18500.0, forceUpdate);
+            otHfLeakLPF.setCutoff((mode == 2) ? 13000.0 : 16000.0, forceUpdate);
 
             lastPresence  = p.presence;
             lastPowerMode = mode;
@@ -1855,11 +1855,11 @@ public:
         const float wPent = std::clamp(1.0f - wUL - w6L6,     0.0f, 1.0f);
 
         // Multi-Node B+1..B+4 Rail Stiffness:
-        // UL: ultra-stiff 3.8% | PENT: lively 7.5% | 6L6 100W: elastic blues-rock sag 17.5%
-        const float maxB1Drop  = 0.038f * wUL + 0.075f * wPent + 0.175f * w6L6;
-        const float maxB2Drop  = 0.032f * wUL + 0.080f * wPent + 0.195f * w6L6;
-        const float b1Sens     = 0.018f * wUL + 0.036f * wPent + 0.078f * w6L6;
-        const float b2Sens     = 0.016f * wUL + 0.042f * wPent + 0.088f * w6L6;
+        // UL: ultra-stiff 3.8% | PENT (#007): stiff 7.0% | 6L6 100W (#002): elastic blues-rock sag 17.5%
+        const float maxB1Drop  = 0.038f * wUL + 0.070f * wPent + 0.175f * w6L6;
+        const float maxB2Drop  = 0.032f * wUL + 0.075f * wPent + 0.195f * w6L6;
+        const float b1Sens     = 0.018f * wUL + 0.034f * wPent + 0.078f * w6L6;
+        const float b2Sens     = 0.016f * wUL + 0.040f * wPent + 0.088f * w6L6;
 
         // Current-Coupled 120 Hz Full-Wave Rectifier B+ Ripple
         const float nextRC = ripCos * ripDCos - ripSin * ripDSin;
@@ -1872,18 +1872,18 @@ public:
         }
         const float rippleWave  = ripSin + 0.26f * (2.0f * ripSin * ripCos);
         const float rippleLoad  = std::clamp(b1Sag * 0.55f, 0.0f, 1.0f);
-        const float rippleDepth = (0.0045f * wUL + 0.0080f * wPent + 0.0145f * w6L6) * rippleLoad;
+        const float rippleDepth = (0.0045f * wUL + 0.0075f * wPent + 0.0145f * w6L6) * rippleLoad;
         const float rippleMod   = 1.0f - rippleDepth * rippleWave;
 
         const float railPower  = (1.0f - std::clamp(b1Sag * b1Sens, 0.0f, maxB1Drop)) * rippleMod;
         const float screenRail = (1.0f - std::clamp(b2Sag * b2Sens, 0.0f, maxB2Drop)) * (1.0f - 0.72f * rippleDepth * rippleWave);
         const float railPI     = 1.0f - std::clamp(b3Sag * (0.010f + 0.022f * w6L6), 0.0f, 0.020f + 0.035f * w6L6);
 
-        // 1. Authentic Global NFB Summing @ LTP Phase Inverter Inverting Grid
+        // 1. Authentic Global NFB Summing @ LTP Phase Inverter Inverting Grid (~6.4..7.1 dB GNFB in 150W modes)
         const float fbRaw     = gnfbLPF.process(otFbState);
         const float fbShaped  = gnfbPresenceCut.process(fbRaw);
-        const float gnfbDepth = 0.34f * wUL + 0.22f * wPent + 0.12f * w6L6;
-        const float modeTrim  = 1.00f * wUL + 0.91f * wPent + 0.56f * w6L6;
+        const float gnfbDepth = 0.36f * wUL + 0.34f * wPent + 0.22f * w6L6;
+        const float modeTrim  = 0.52f * wUL + 0.46f * wPent + 0.34f * w6L6;
         const float piIn      = (in * masterGainSmooth.next() * modeTrim - fbShaped * gnfbDepth) / railPI;
 
         // Pure ADAA-1 DC-Biased Differential LTP Phase Inverter (Zero Wavefolding)
@@ -1896,16 +1896,16 @@ public:
         const double piPos   = kPiHead * (static_cast<double>(adaaPiPos.process( piU + piBiasP)) - piOffP);
         const double piNeg   = kPiHead * (static_cast<double>(adaaPiNeg.process(-piU + piBiasN)) - piOffN);
 
-        // 2. 12BH7 Dual Cathode Follower Driver (Bypassed to Direct LTP PI in 100W 6L6 mode)
+        // 2. Stiff 12BH7 Dual Cathode Follower Driver (High-Transient Buffer in 150W; Bypassed in 100W 6L6)
         const float cfPeak   = static_cast<float>(0.5 * (std::fabs(piPos) + std::fabs(piNeg)));
-        const float cfThresh = 0.78f * wUL + 0.66f * wPent + 0.56f * w6L6;
+        const float cfThresh = 0.95f * wUL + 0.85f * wPent + 0.56f * w6L6;
         const float cfEx     = std::max(0.0f, cfPeak - cfThresh);
         const float cfC      = (cfEx > cfEnv) ? cfAtk : cfRel;
         cfEnv = cfC * cfEnv + (1.0f - cfC) * cfEx;
-        const double cfAmt  = 0.14 * wUL + 0.20 * wPent + 0.25 * w6L6;
+        const double cfAmt  = 0.025 * static_cast<double>(wUL) + 0.040 * static_cast<double>(wPent) + 0.080 * static_cast<double>(w6L6);
         const double cfComp = 1.0 / (1.0 + cfAmt * static_cast<double>(cfEnv));
 
-        const double kCfHead  = 3.45;
+        const double kCfHead  = 3.85;
         const double cfPos    = (kCfHead * static_cast<double>(adaaCfPos.process((piPos * cfComp) / kCfHead))) * 0.97;
         const double cfNeg    = (kCfHead * static_cast<double>(adaaCfNeg.process((piNeg * cfComp) / kCfHead))) * 0.97;
         const double cfOut    = 0.5 * (cfPos - cfNeg);
@@ -1913,15 +1913,7 @@ public:
         const float  pwrIn    = static_cast<float>((1.0 - static_cast<double>(w6L6)) * cfOut
                                                  + static_cast<double>(w6L6) * piDirect) * railPI;
 
-        // Update B+1..B+4 RC Ladder
-        const float pwrDraw = std::max(0.0f, std::fabs(pwrIn) - (0.72f - 0.36f * w6L6));
-        const float b1C = (pwrDraw > b1Sag) ? b1Atk : b1Rel;
-        b1Sag = b1C * b1Sag + (1.0f - b1C) * pwrDraw;
-        b2Sag = b2Coeff * b2Sag + (1.0f - b2Coeff) * b1Sag;
-        b3Sag = b3Coeff * b3Sag + (1.0f - b3Coeff) * b2Sag;
-        b4Sag = b4Coeff * b4Sag + (1.0f - b4Coeff) * b3Sag;
-
-        // 3. Quad Power Stage: Separated B+1 Plate Swing & B+2 Screen gm Compression
+        // 3. Quad Power Stage: Calibrated Open-Loop Voltage Gain + Separated B+1 Plate & B+2 Screen gm
         const float scrDraw = std::max(0.0f, std::fabs(ulScreenState) - 0.48f);
         const float scrC    = (scrDraw > scrEnv) ? scrAtk : scrRel;
         scrEnv = scrC * scrEnv + (1.0f - scrC) * scrDraw;
@@ -1929,15 +1921,26 @@ public:
         const float dynScreenTap = wUL * (0.14f + std::min(0.06f, scrEnv * 0.045f));
         const float ulDrive      = pwrIn - ulScreenState * dynScreenTap;
 
-        const double baseHead     = 3.45 * wUL + 2.97 * wPent + 1.38 * w6L6;
+        const double openLoopDrive = 3.80 * static_cast<double>(wUL)
+                                   + 3.85 * static_cast<double>(wPent)
+                                   + 3.50 * static_cast<double>(w6L6);
+        const double baseHead     = 3.45 * static_cast<double>(wUL)
+                                  + 3.10 * static_cast<double>(wPent)
+                                  + 1.45 * static_cast<double>(w6L6);
         const double pwrPlateHead = baseHead * static_cast<double>(railPower);
         const double screenDrive  = 0.25 + 0.75 * static_cast<double>(screenRail);
-        const double sc           = (static_cast<double>(ulDrive) * screenDrive) / pwrPlateHead;
+        const double sc           = (static_cast<double>(ulDrive) * openLoopDrive * screenDrive) / pwrPlateHead;
 
-        // Matched-pair harmonic asymmetry (consistent polarity, zero OT DC bias shift)
-        const double kneeT    = 0.460 * wUL + 0.140 * wPent + 0.060 * w6L6;
-        const double kPosGain = 1.040 * wUL + 1.065 * wPent + 1.080 * w6L6;
-        const double kNegGain = 0.965 * wUL + 0.940 * wPent + 0.925 * w6L6;
+        // Authentic 6550A Pentode #007 knee (0.24) + matched-pair harmonic asymmetry
+        const double kneeT    = 0.460 * static_cast<double>(wUL)
+                              + 0.240 * static_cast<double>(wPent)
+                              + 0.060 * static_cast<double>(w6L6);
+        const double kPosGain = 1.040 * static_cast<double>(wUL)
+                              + 1.060 * static_cast<double>(wPent)
+                              + 1.080 * static_cast<double>(w6L6);
+        const double kNegGain = 0.965 * static_cast<double>(wUL)
+                              + 0.945 * static_cast<double>(wPent)
+                              + 0.925 * static_cast<double>(w6L6);
 
         constexpr double kAbOverlapSq = 0.032;
         constexpr double kIdleHalf    = 0.0894427191;
@@ -1951,6 +1954,14 @@ public:
         const double negBranch = static_cast<double>(adaa6550Neg.process(sNeg * kNegGain, kneeT));
         const float  pwrOut    = static_cast<float>((posBranch - negBranch - kBiasDc) * pwrPlateHead);
         ulScreenState          = ulScreenLPF.process(pwrOut * 0.40f);
+
+        // Update B+1..B+4 RC Ladder from actual power-tube current demand
+        const float pwrDraw = std::max(0.0f, std::fabs(pwrOut) - (0.95f * wUL + 0.85f * wPent + 0.42f * w6L6));
+        const float b1C = (pwrDraw > b1Sag) ? b1Atk : b1Rel;
+        b1Sag = b1C * b1Sag + (1.0f - b1C) * pwrDraw;
+        b2Sag = b2Coeff * b2Sag + (1.0f - b2Coeff) * b1Sag;
+        b3Sag = b3Coeff * b3Sag + (1.0f - b3Coeff) * b2Sag;
+        b4Sag = b4Coeff * b4Sag + (1.0f - b4Coeff) * b3Sag;
 
         // 4. Output Transformer: Sample-Rate Invariant Jiles-Atherton Hysteresis
         const float lfFlux = otFluxLPF.process(pwrOut);
@@ -1977,7 +1988,7 @@ public:
         otOut = ulInductance.process(otOut);
         otFbState = otOut;
 
-        return outDcBlock.process(otOut) * (1.0f + 0.18f * w6L6);
+        return outDcBlock.process(otOut);
     }
 
 private:
@@ -2389,8 +2400,8 @@ private:
                 return;
             }
 
-            // Sample-by-sample synchronized Preamp(OS) -> Parallel Spring Reverb(1x) -> PowerCore(OS)
-            float dryOS[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            // Sample-by-sample synchronized: V1b(OS) -> Parallel Reverb(1x) -> (+) Sum -> 11-Step Filters & V2(OS) -> PowerCore(OS)
+            float postV1bOS[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             for (size_t b = 0; b < nBase; ++b)
             {
                 const float railPre = powerCore.getRailPre();
@@ -2401,11 +2412,8 @@ private:
                 {
                     const float postV1b = preampCore.processPreFilter(subPtr[k], railPre);
                     tapSum += postV1b;
-                    const float preOut = preampCore.processStepFiltersAndV2(postV1b, railPre);
                     if (k < 4u)
-                        dryOS[k] = preOut;
-                    const float aPre = std::fabs(preOut);
-                    if (aPre > preBlockPeak) preBlockPeak = aPre;
+                        postV1bOS[k] = postV1b;
                 }
 
                 const float w0 = prevRevWet1x;
@@ -2416,8 +2424,12 @@ private:
                 {
                     const float frac   = static_cast<float>(k + 1u) * invOsM;
                     const float wet    = w0 + frac * (w1 - w0);
-                    const float dryVal = (k < 4u) ? dryOS[k] : 0.0f;
-                    const float pwrOut = powerCore.processSample(dryVal + wet);
+                    const float dryVal = (k < 4u) ? postV1bOS[k] : 0.0f;
+                    const float preOut = preampCore.processStepFiltersAndV2(dryVal + wet, railPre);
+                    const float aPre = std::fabs(preOut);
+                    if (aPre > preBlockPeak) preBlockPeak = aPre;
+
+                    const float pwrOut = powerCore.processSample(preOut);
                     subPtr[k] = pwrOut;
                     const float aPwr = std::fabs(pwrOut);
                     if (aPwr > pwrBlockPeak) pwrBlockPeak = aPwr;
@@ -2492,7 +2504,7 @@ private:
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("middle"), "Middle", 0.0f, 10.0f, 5.0f));
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("bass"), "Bass", 0.0f, 10.0f, 5.5f));
         params.push_back(std::make_unique<juce::AudioParameterInt>(makeParamID("highFilter"), "High Filter", 1, 11, 3));
-        params.push_back(std::make_unique<juce::AudioParameterInt>(makeParamID("lowFilter"), "Low Filter", 1, 11, 6));
+        params.push_back(std::make_unique<juce::AudioParameterInt>(makeParamID("lowFilter"), "Low Filter", 1, 11, 9));
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("revSend"), "Reverb Send", 0.0f, 10.0f, 3.5f));
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("revReturn"), "Reverb Return", 0.0f, 10.0f, 2.5f));
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("master"), "Master", 0.0f, 10.0f, 6.0f));
@@ -2501,7 +2513,7 @@ private:
         // 1U Lunalator Companion Rack
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("inputTrim"), "Input Trim", -12.0f, 12.0f, 0.0f));
         params.push_back(std::make_unique<juce::AudioParameterChoice>(makeParamID("pwrMode"), "Power Mode",
-                                                                      juce::StringArray { "150W UL", "150W Pentode", "100W 6L6" }, 0));
+                                                                      juce::StringArray { "150W UL", "150W Pentode", "100W 6L6" }, 1));
         params.push_back(std::make_unique<juce::AudioParameterBool>(makeParamID("cabOn"), "Cab Sim", true));
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("outVol"), "Master Output", -24.0f, 12.0f, 0.0f));
 
