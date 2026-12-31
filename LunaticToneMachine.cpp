@@ -1121,29 +1121,132 @@ struct AmpParams
 // High-B+ 12AX7 Triode Stage (3-Iter NR ZDF + ADAA-1 + Dynamic Miller LPF + Dynamic Cathode Bias Shift)
 struct TriodeStage
 {
-    float      gridCapV   = 0.0f;
-    float      cathBiasV  = 0.0f;
-    float      millerEnv  = 0.0f;
-    float      atk        = 0.99f;
-    float      rel        = 0.9995f;
-    float      cathAtk    = 0.999f;
-    float      cathRel    = 0.9998f;
-    float      milAtk     = 0.98f;
-    float      milRel     = 0.996f;
-    double     millerGLo  = 0.18;
-    double     millerGHi  = 0.28;
+    struct AdaaAsymTriode
+    {
+        static constexpr double kPosKnee  = 0.14;
+        static constexpr double kPosLimit = 0.92;
+        static constexpr double kPosSpan  = kPosLimit - kPosKnee;
+        static constexpr double kInvPos   = 1.0 / kPosSpan;
+
+        static constexpr double kNegKnee  = 0.02;
+        static constexpr double kNegLimit = 1.18;
+        static constexpr double kNegSpan  = kNegLimit - kNegKnee;
+        static constexpr double kInvNeg   = 1.0 / kNegSpan;
+
+        double xPrev  = 0.0;
+        double f1Prev = 0.0;
+        bool   primed = false;
+
+        void reset() noexcept
+        {
+            xPrev  = 0.0;
+            f1Prev = 0.0;
+            primed = false;
+        }
+
+        static inline double eval(double x) noexcept
+        {
+            if (!std::isfinite(x))
+                return 0.0;
+            if (x >= 0.0)
+            {
+                if (x <= kPosKnee)
+                    return x;
+                const double u = (x - kPosKnee) * kInvPos;
+                return kPosKnee + kPosSpan * std::tanh(u);
+            }
+            const double ax = -x;
+            if (ax <= kNegKnee)
+                return x;
+            const double u = (ax - kNegKnee) * kInvNeg;
+            return -(kNegKnee + kNegSpan * std::tanh(u));
+        }
+
+        static inline double antideriv(double x) noexcept
+        {
+            if (!std::isfinite(x))
+                return 0.0;
+            if (x >= 0.0)
+            {
+                if (x <= kPosKnee)
+                    return 0.5 * x * x;
+                const double u  = (x - kPosKnee) * kInvPos;
+                const double lc = u + std::log1p(std::exp(-2.0 * u)) - kLn2;
+                return 0.5 * kPosKnee * kPosKnee + kPosKnee * (x - kPosKnee) + kPosSpan * kPosSpan * lc;
+            }
+            const double ax = -x;
+            if (ax <= kNegKnee)
+                return 0.5 * ax * ax;
+            const double u  = (ax - kNegKnee) * kInvNeg;
+            const double lc = u + std::log1p(std::exp(-2.0 * u)) - kLn2;
+            return 0.5 * kNegKnee * kNegKnee + kNegKnee * (ax - kNegKnee) + kNegSpan * kNegSpan * lc;
+        }
+
+        static inline double slopeAt(double x) noexcept
+        {
+            if (!std::isfinite(x))
+                return 1.0;
+            if (x >= 0.0)
+            {
+                if (x <= kPosKnee)
+                    return 1.0;
+                const double th = std::tanh((x - kPosKnee) * kInvPos);
+                return std::max(0.25, 1.0 - th * th);
+            }
+            const double ax = -x;
+            if (ax <= kNegKnee)
+                return 1.0;
+            const double th = std::tanh((ax - kNegKnee) * kInvNeg);
+            return std::max(0.25, 1.0 - th * th);
+        }
+
+        inline double process(double x) noexcept
+        {
+            if (!std::isfinite(x))
+                x = 0.0;
+            const double f1 = antideriv(x);
+            if (!primed)
+            {
+                primed = true;
+                xPrev  = x;
+                f1Prev = f1;
+                return eval(x);
+            }
+
+            const double dx = x - xPrev;
+            const double y  = (std::fabs(dx) > 1.0e-4)
+                                ? (f1 - f1Prev) / dx
+                                : eval(0.5 * (x + xPrev));
+
+            xPrev  = x;
+            f1Prev = f1;
+            return y;
+        }
+    };
+
+    float      gridCapV    = 0.0f;
+    float      cathBiasV   = 0.0f;
+    float      millerEnv   = 0.0f;
+    float      atk         = 0.99f;
+    float      rel         = 0.9995f;
+    float      cathAtk     = 0.999f;
+    float      cathRel     = 0.9998f;
+    float      milAtk      = 0.98f;
+    float      milRel      = 0.996f;
+    double     millerGLo   = 0.18;
+    double     millerGHi   = 0.28;
     double     millerState = 0.0;
     TptOnePole couplingHPF;
-    AdaaLinearKnee   adaaPlate;
+    AdaaAsymTriode adaaPlate;
 
     void prepare(double fs, double millerHz, double hpHz) noexcept
     {
         fs = std::max(8000.0, fs);
         atk     = static_cast<float>(std::exp(-1.0 / (0.0018 * fs)));
         rel     = static_cast<float>(std::exp(-1.0 / (0.055  * fs)));
-        cathAtk = static_cast<float>(std::exp(-1.0 / (0.012  * fs))); // Rk//Ck cathode cap charge
-        cathRel = static_cast<float>(std::exp(-1.0 / (0.048  * fs))); // Rk//Ck cathode cap recovery
-        milAtk  = static_cast<float>(std::exp(-1.0 / (0.0004 * fs))); // Smooth dynamic Miller opening
+        cathAtk = static_cast<float>(std::exp(-1.0 / (0.012  * fs)));
+        cathRel = static_cast<float>(std::exp(-1.0 / (0.048  * fs)));
+        milAtk  = static_cast<float>(std::exp(-1.0 / (0.0004 * fs)));
         milRel  = static_cast<float>(std::exp(-1.0 / (0.0035 * fs)));
 
         const double fLo = std::clamp(millerHz, 1000.0, fs * 0.40);
@@ -1193,18 +1296,12 @@ struct TriodeStage
                          float gridThresh, float outScale, float railScale,
                          bool enableBlocking = true) noexcept
     {
-        // 1. Dynamic Miller Capacitance LPF: opens up smoothly as instantaneous gain Av drops under drive
-        const double dynMilG = millerGLo + static_cast<double>(millerEnv) * (millerGHi - millerGLo);
-        const double rawDrv  = static_cast<double>(in * drive);
-        const double vMil    = (rawDrv - millerState) * dynMilG;
-        const double pre     = vMil + millerState;
-        millerState          = pre + vMil;
-
+        const double pre     = std::isfinite(in) ? static_cast<double>(in * drive) : 0.0;
         const double rScale  = std::max(0.5, static_cast<double>(railScale));
         const double hRoom   = std::max(0.25, static_cast<double>(headroom)) * rScale;
         const double vThresh = static_cast<double>(gridThresh) * rScale;
 
-        // 2. ZDF Grid Conduction + Coupling-Cap Grid Blocking + Dynamic Cathode Bias Shift (Rk//Ck)
+        // 1. ZDF Grid Conduction + Coupling-Cap Grid Blocking + Dynamic Cathode Bias Shift (Rk//Ck)
         const double vIn  = pre - (enableBlocking ? static_cast<double>(gridCapV) : 0.0)
                                 - static_cast<double>(cathBiasV) * (hRoom * 0.22);
         const double rgGg = enableBlocking ? 0.42 : 0.22;
@@ -1232,24 +1329,31 @@ struct TriodeStage
             gridCapV = 0.0f;
         }
 
-        // 3. Plate Saturation + Dynamic Cathode Cap & Miller Envelope Update
-        const double vNorm   = vg / hRoom;
-        const double dynAsym = static_cast<double>(asym) + static_cast<double>(cathBiasV) * 0.14;
-        const double shifted = vNorm + dynAsym * vNorm * vNorm;
-        const double plate   = hRoom * (static_cast<double>(adaaPlate.process(shifted, 0.08))
-                                        - dynAsym * 0.18 * std::tanh(vNorm * vNorm));
+        // 2. Monotonic Asymmetric 12AX7 Plate Transfer (Pure C2 ADAA-1, Zero Wavefolding)
+        const double vNorm      = vg / hRoom;
+        const double dynBias    = -std::clamp(static_cast<double>(asym) * 1.45 + static_cast<double>(cathBiasV) * 0.14, 0.0, 0.30);
+        const double biasOff    = AdaaAsymTriode::eval(dynBias);
+        const double invSlope   = 1.0 / AdaaAsymTriode::slopeAt(dynBias);
+        const double plate      = (hRoom * invSlope) * (adaaPlate.process(vNorm + dynBias) - biasOff);
 
-        // Update Dynamic Cathode Bias Shift (only wakes up on real musical overdrive > 0.38)
+        // Update Dynamic Cathode Bias Shift (Rk//Ck touch bloom)
         const float cathTarget = std::clamp(static_cast<float>(std::max(0.0, vNorm - 0.38) * 0.22), 0.0f, 0.16f);
         const float cathC      = (cathTarget > cathBiasV) ? cathAtk : cathRel;
         cathBiasV = cathC * cathBiasV + (1.0f - cathC) * cathTarget;
 
-        // Update Dynamic Miller Opening Envelope (tracks instantaneous gain compression 1 - sech^2)
-        const float satAmt = std::clamp(static_cast<float>(vNorm * vNorm * 0.55), 0.0f, 1.0f);
+        // Update Dynamic Miller Opening Envelope
+        const double v2    = vNorm * vNorm;
+        const float satAmt = static_cast<float>(std::clamp((v2 * 0.85) / (1.0 + 0.12 * v2), 0.0, 1.0));
         const float milC   = (satAmt > millerEnv) ? milAtk : milRel;
         millerEnv = milC * millerEnv + (1.0f - milC) * satAmt;
 
-        return couplingHPF.process(static_cast<float>(plate) * outScale);
+        // 3. Post-Clip Dynamic Miller Capacitance LPF (tames upper harmonics generated by grid/plate clipping)
+        const double dynMilG = std::clamp(millerGLo + static_cast<double>(millerEnv) * (millerGHi - millerGLo), millerGLo, millerGHi);
+        const double vMil    = (plate - millerState) * dynMilG;
+        const double milOut  = vMil + millerState;
+        millerState          = milOut + vMil;
+
+        return couplingHPF.process(static_cast<float>(milOut) * outScale);
     }
 };
 
@@ -1456,10 +1560,14 @@ public:
         {
             fetWasActive = true;
             const float  fetIn  = fetHPF.process(safeIn) * fetDrive;
-            constexpr double kFetHead = 3.4;
-            const double u      = static_cast<double>(fetIn) / kFetHead;
-            const double fetSq  = u + 0.048 * u * u;
-            const float  fetOut = fetDrainHPF.process(static_cast<float>(kFetHead) * adaaFet.process(fetSq));
+            constexpr double kFetHead    = 3.4;
+            constexpr double kFetBias    = 0.14;
+            constexpr double kFetBiasOff = 0.1390924479;
+            constexpr double kFetNorm    = 1.0197283860;
+            const double u         = static_cast<double>(fetIn) / kFetHead;
+            const double fetShaped = (kFetHead * kFetNorm)
+                                   * (static_cast<double>(adaaFet.process(u + kFetBias)) - kFetBiasOff);
+            const float  fetOut    = fetDrainHPF.process(static_cast<float>(fetShaped));
             x = safeIn + fetMix * (fetOut - safeIn);
         }
         else if (fetWasActive)
@@ -1618,9 +1726,9 @@ public:
         ulInductance.prepare(fs);
         ulInductance.setTarget(CytomicSVF::Mode::HighShelf, 4000.0, 0.707, 0.85, true);
 
-        gnfbLPF.prepare(fs, 19500.0, false);
+        // Wideband GNFB LPF for generous phase margin across all sample rates
+        gnfbLPF.prepare(fs, std::min(42000.0, fs * 0.35), false);
         gnfbPresenceCut.prepare(fs);
-        presencePostTrim.prepare(fs);
 
         b1Atk   = static_cast<float>(std::exp(-1.0 / (0.006 * fs)));
         b1Rel   = static_cast<float>(std::exp(-1.0 / (0.075 * fs)));
@@ -1634,7 +1742,7 @@ public:
         scrRel = static_cast<float>(std::exp(-1.0 / (0.060  * fs)));
 
         jaRelaxAlpha = 1.0 - std::exp(-1.0 / std::max(1.0, 0.000113 * fs));
-        jaLeakCoeff = std::exp(-1.0 / (0.065 * fs));
+        jaLeakCoeff  = std::exp(-1.0 / (0.065 * fs));
 
         const double wRip = 2.0 * kPi * 120.0 / fs; // 120 Hz Full-Wave Rectifier Ripple
         ripDCos = static_cast<float>(std::cos(wRip));
@@ -1651,7 +1759,7 @@ public:
     {
         ulScreenLPF.reset(); otFluxLPF.reset(); otHfLeakLPF.reset(); otSubTightHPF.reset(); outDcBlock.reset();
         ulResPeak.reset(); ulMidDip.reset(); ulInductance.reset();
-        gnfbLPF.reset(); gnfbPresenceCut.reset(); presencePostTrim.reset();
+        gnfbLPF.reset(); gnfbPresenceCut.reset();
 
         adaaPiPos.reset();   adaaPiNeg.reset();
         adaaCfPos.reset();   adaaCfNeg.reset();
@@ -1672,7 +1780,7 @@ public:
     {
         ulScreenLPF.sanitize(); otFluxLPF.sanitize(); otHfLeakLPF.sanitize(); otSubTightHPF.sanitize(); outDcBlock.sanitize();
         ulResPeak.sanitize(); ulMidDip.sanitize(); ulInductance.sanitize();
-        gnfbLPF.sanitize(); gnfbPresenceCut.sanitize(); presencePostTrim.sanitize();
+        gnfbLPF.sanitize(); gnfbPresenceCut.sanitize();
 
         b1Sag = flushDenormalF(b1Sag); b2Sag = flushDenormalF(b2Sag);
         b3Sag = flushDenormalF(b3Sag); b4Sag = flushDenormalF(b4Sag);
@@ -1709,7 +1817,6 @@ public:
         {
             const double pr = std::clamp(static_cast<double>(p.presence) * 0.1, 0.0, 1.0);
             gnfbPresenceCut.setTarget(CytomicSVF::Mode::HighShelf, 2150.0, 0.70, -pr * 11.2, forceUpdate);
-            presencePostTrim.setTarget(CytomicSVF::Mode::HighShelf, 2550.0, 0.72, -0.9 + pr * 3.1, forceUpdate);
 
             // Reactive 4x12 speaker impedance + OT bandwidth per topology
             const double resHz   = (mode == 2) ? 98.0  : 96.0;
@@ -1722,7 +1829,6 @@ public:
             ulMidDip.setTarget(CytomicSVF::Mode::Bell, 380.0, 1.15, midDb, forceUpdate);
             ulInductance.setTarget(CytomicSVF::Mode::HighShelf, indHz, 0.707, indDb, forceUpdate);
 
-            // 150W bass iron (24 Hz..12.5 kHz) vs 100W 6L6GC guitar iron (38 Hz..8.8 kHz)
             otSubTightHPF.setCutoff((mode == 2) ? 38.0 : 24.0, forceUpdate);
             otHfLeakLPF.setCutoff((mode == 2) ? 13500.0 : 18500.0, forceUpdate);
 
@@ -1749,12 +1855,13 @@ public:
         const float wPent = std::clamp(1.0f - wUL - w6L6,     0.0f, 1.0f);
 
         // Multi-Node B+1..B+4 Rail Stiffness:
-        // UL: ultra-stiff 3.8% | PENT: lively 7.5% | 6L6 100W (#002): elastic blues-rock sag 17.5%
+        // UL: ultra-stiff 3.8% | PENT: lively 7.5% | 6L6 100W: elastic blues-rock sag 17.5%
         const float maxB1Drop  = 0.038f * wUL + 0.075f * wPent + 0.175f * w6L6;
         const float maxB2Drop  = 0.032f * wUL + 0.080f * wPent + 0.195f * w6L6;
         const float b1Sens     = 0.018f * wUL + 0.036f * wPent + 0.078f * w6L6;
         const float b2Sens     = 0.016f * wUL + 0.042f * wPent + 0.088f * w6L6;
-        // Current-Coupled 120 Hz Full-Wave Rectifier B+ Ripple (Analog Glue & Vintage Ghosting under heavy load)
+
+        // Current-Coupled 120 Hz Full-Wave Rectifier B+ Ripple
         const float nextRC = ripCos * ripDCos - ripSin * ripDSin;
         const float nextRS = ripSin * ripDCos + ripCos * ripDSin;
         ripCos = nextRC; ripSin = nextRS;
@@ -1763,7 +1870,7 @@ public:
             const float invM = 0.5f * (3.0f - (ripCos * ripCos + ripSin * ripSin));
             ripCos *= invM; ripSin *= invM;
         }
-        const float rippleWave  = ripSin + 0.26f * (2.0f * ripSin * ripCos); // 120 Hz + 240 Hz rectifier sawtooth
+        const float rippleWave  = ripSin + 0.26f * (2.0f * ripSin * ripCos);
         const float rippleLoad  = std::clamp(b1Sag * 0.55f, 0.0f, 1.0f);
         const float rippleDepth = (0.0045f * wUL + 0.0080f * wPent + 0.0145f * w6L6) * rippleLoad;
         const float rippleMod   = 1.0f - rippleDepth * rippleWave;
@@ -1776,16 +1883,20 @@ public:
         const float fbRaw     = gnfbLPF.process(otFbState);
         const float fbShaped  = gnfbPresenceCut.process(fbRaw);
         const float gnfbDepth = 0.34f * wUL + 0.22f * wPent + 0.12f * w6L6;
-        // Clean-level compensated loop trim so flipping UL -> PENT -> 6L6 never blasts volume while 6L6 blooms early!
         const float modeTrim  = 1.00f * wUL + 0.91f * wPent + 0.56f * w6L6;
         const float piIn      = (in * masterGainSmooth.next() * modeTrim - fbShaped * gnfbDepth) / railPI;
 
+        // Pure ADAA-1 DC-Biased Differential LTP Phase Inverter (Zero Wavefolding)
         const double kPiHead = 4.30 * static_cast<double>(wUL + wPent) + 2.35 * static_cast<double>(w6L6);
-        const double piU   = static_cast<double>(piIn) / kPiHead;
-        const double piPos = kPiHead * static_cast<double>(adaaPiPos.process( piU + (0.024 + 0.042 * w6L6) * piU * piU));
-        const double piNeg = kPiHead * static_cast<double>(adaaPiNeg.process(-piU + (0.015 + 0.025 * w6L6) * piU * piU));
+        const double piU     = static_cast<double>(piIn) / kPiHead;
+        const double piBiasP =  (0.08 + 0.07 * static_cast<double>(w6L6));
+        const double piBiasN = -(0.06 + 0.06 * static_cast<double>(w6L6));
+        const double piOffP  = std::tanh(piBiasP);
+        const double piOffN  = std::tanh(piBiasN);
+        const double piPos   = kPiHead * (static_cast<double>(adaaPiPos.process( piU + piBiasP)) - piOffP);
+        const double piNeg   = kPiHead * (static_cast<double>(adaaPiNeg.process(-piU + piBiasN)) - piOffN);
 
-        // 2. 12BH7 Dual Cathode Follower Driver (Active in 150W UL/PENT; BYPASSED to Direct LTP PI in 100W 6L6 #002!)
+        // 2. 12BH7 Dual Cathode Follower Driver (Bypassed to Direct LTP PI in 100W 6L6 mode)
         const float cfPeak   = static_cast<float>(0.5 * (std::fabs(piPos) + std::fabs(piNeg)));
         const float cfThresh = 0.78f * wUL + 0.66f * wPent + 0.56f * w6L6;
         const float cfEx     = std::max(0.0f, cfPeak - cfThresh);
@@ -1798,7 +1909,7 @@ public:
         const double cfPos    = (kCfHead * static_cast<double>(adaaCfPos.process((piPos * cfComp) / kCfHead))) * 0.97;
         const double cfNeg    = (kCfHead * static_cast<double>(adaaCfNeg.process((piNeg * cfComp) / kCfHead))) * 0.97;
         const double cfOut    = 0.5 * (cfPos - cfNeg);
-        const double piDirect = 0.5 * (piPos - piNeg) * 1.15; // Raw high-Z LTP PI drive straight into 6L6GC grids!
+        const double piDirect = 0.5 * (piPos - piNeg) * 1.15;
         const float  pwrIn    = static_cast<float>((1.0 - static_cast<double>(w6L6)) * cfOut
                                                  + static_cast<double>(w6L6) * piDirect) * railPI;
 
@@ -1810,7 +1921,7 @@ public:
         b3Sag = b3Coeff * b3Sag + (1.0f - b3Coeff) * b2Sag;
         b4Sag = b4Coeff * b4Sag + (1.0f - b4Coeff) * b3Sag;
 
-        // 3. Quad Power Stage: 6550A UL vs 6550A Pentode vs 100W 6L6GC (#002 Chewy Blues Voice)
+        // 3. Quad Power Stage: Separated B+1 Plate Swing & B+2 Screen gm Compression
         const float scrDraw = std::max(0.0f, std::fabs(ulScreenState) - 0.48f);
         const float scrC    = (scrDraw > scrEnv) ? scrAtk : scrRel;
         scrEnv = scrC * scrEnv + (1.0f - scrC) * scrDraw;
@@ -1818,15 +1929,15 @@ public:
         const float dynScreenTap = wUL * (0.14f + std::min(0.06f, scrEnv * 0.045f));
         const float ulDrive      = pwrIn - ulScreenState * dynScreenTap;
 
-        const double baseHead = 3.45 * wUL + 2.97 * wPent + 1.38 * w6L6;
-        const double pwrHead  = baseHead * static_cast<double>(railPower * screenRail);
-        const double sc       = static_cast<double>(ulDrive) / pwrHead;
+        const double baseHead     = 3.45 * wUL + 2.97 * wPent + 1.38 * w6L6;
+        const double pwrPlateHead = baseHead * static_cast<double>(railPower);
+        const double screenDrive  = 0.25 + 0.75 * static_cast<double>(screenRail);
+        const double sc           = (static_cast<double>(ulDrive) * screenDrive) / pwrPlateHead;
 
-        // C2-smooth beam-tetrode knee & constructive warm H2 harmonic asymmetry:
-        // UL: linear knee 0.48 (hi-fi punch) | PENT: 0.16 (raw 150W) | 6L6: 0.00 (syrupy soft-knee + lush warm H2)
+        // Matched-pair harmonic asymmetry (consistent polarity, zero OT DC bias shift)
         const double kneeT    = 0.460 * wUL + 0.140 * wPent + 0.060 * w6L6;
-        const double kPosGain = 1.045 * wUL + 1.085 * wPent + 0.860 * w6L6;
-        const double kNegGain = 0.960 * wUL + 0.930 * wPent + 1.220 * w6L6;
+        const double kPosGain = 1.040 * wUL + 1.065 * wPent + 1.080 * w6L6;
+        const double kNegGain = 0.965 * wUL + 0.940 * wPent + 0.925 * w6L6;
 
         constexpr double kAbOverlapSq = 0.032;
         constexpr double kIdleHalf    = 0.0894427191;
@@ -1838,10 +1949,10 @@ public:
 
         const double posBranch = static_cast<double>(adaa6550Pos.process(sPos * kPosGain, kneeT));
         const double negBranch = static_cast<double>(adaa6550Neg.process(sNeg * kNegGain, kneeT));
-        const float  pwrOut    = static_cast<float>((posBranch - negBranch - kBiasDc) * pwrHead);
+        const float  pwrOut    = static_cast<float>((posBranch - negBranch - kBiasDc) * pwrPlateHead);
         ulScreenState          = ulScreenLPF.process(pwrOut * 0.40f);
 
-        // 4. Output Transformer — 150W Bass Iron (UL/PENT) vs 100W Guitar Iron (6L6) Jiles-Atherton Hysteresis
+        // 4. Output Transformer: Sample-Rate Invariant Jiles-Atherton Hysteresis
         const float lfFlux = otFluxLPF.process(pwrOut);
         const float hfPass = pwrOut - lfFlux;
 
@@ -1866,7 +1977,7 @@ public:
         otOut = ulInductance.process(otOut);
         otFbState = otOut;
 
-        return outDcBlock.process(presencePostTrim.process(otOut)) * (1.0f + 0.18f * w6L6);
+        return outDcBlock.process(otOut) * (1.0f + 0.18f * w6L6);
     }
 
 private:
@@ -1878,7 +1989,7 @@ private:
     int    lastPowerMode = -1;
 
     TptOnePole ulScreenLPF, otFluxLPF, otHfLeakLPF, otSubTightHPF, outDcBlock, gnfbLPF;
-    CytomicSVF ulResPeak, ulMidDip, ulInductance, gnfbPresenceCut, presencePostTrim;
+    CytomicSVF ulResPeak, ulMidDip, ulInductance, gnfbPresenceCut;
 
     AdaaTanh       adaaPiPos, adaaPiNeg, adaaCfPos, adaaCfNeg, adaaOtFlux;
     AdaaLinearKnee adaa6550Pos, adaa6550Neg;
@@ -1907,6 +2018,8 @@ public:
                              .withOutput("Output", juce::AudioChannelSet::stereo(), true)),
           apvts(*this, nullptr, "PARAMS", createParameterLayout())
     {
+        bypassParam = dynamic_cast<juce::AudioParameterBool*>(apvts.getParameter("bypass"));
+        pBypass     = apvts.getRawParameterValue("bypass");
         pPowerOn    = apvts.getRawParameterValue("powerOn");
         pFetOn      = apvts.getRawParameterValue("fetOn");
         pFetGain    = apvts.getRawParameterValue("fetGain");
@@ -1931,62 +2044,79 @@ public:
 
     ~LunaticToneMachineAudioProcessor() override = default;
 
+    juce::AudioProcessorParameter* getBypassParameter() const override
+    {
+        return bypassParam;
+    }
+
     void prepareToPlay(double sampleRate, int samplesPerBlock) override
     {
         const double baseFs = std::max(8000.0, sampleRate);
         preparedMaxBlockSize = std::max(samplesPerBlock, 2048);
 
         // Single-pass adaptive oversampling targeting ~176.4 / 192 kHz internal physical rate
-        // Eliminates double halfband IIR phase distortion & halves oversampling latency!
         const size_t osFactor = (baseFs <= 60000.0)  ? 2u
                               : (baseFs <= 120000.0) ? 1u
                               : 0u;
-        osMultInt       = static_cast<size_t>(1u << osFactor);
-        const double osRate = baseFs * static_cast<double>(osMultInt);
+        const size_t osMult = static_cast<size_t>(1u << osFactor);
+        const double osRate = baseFs * static_cast<double>(osMult);
         useOversampling = (osFactor > 0u);
 
-        int totalLatency = 0;
         if (useOversampling)
         {
             ampOversampler = std::make_unique<juce::dsp::Oversampling<float>>(
                 1u, osFactor, juce::dsp::Oversampling<float>::filterHalfBandPolyphaseIIR, true, false);
             ampOversampler->initProcessing(static_cast<size_t>(preparedMaxBlockSize));
             ampOversampler->reset();
-            totalLatency = static_cast<int>(std::round(ampOversampler->getLatencyInSamples()));
+            reportedLatency = static_cast<int>(std::round(ampOversampler->getLatencyInSamples()));
         }
         else
         {
             ampOversampler.reset();
+            reportedLatency = 0;
         }
+
+        setLatencySamples(reportedLatency);
+
+        // Latency-aligned dry delay buffer for click-free host bypass
+        dryDelaySize = static_cast<size_t>(std::max(32, reportedLatency + 32));
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            dryDelayBuf[ch].assign(dryDelaySize, 0.0f);
+            dryDelayWrite[ch] = 0;
+        }
+        dryScratch.setSize(2, preparedMaxBlockSize, false, true, true);
+        monoWorkBuffer.setSize(1, preparedMaxBlockSize, false, true, true);
 
         preampCore.prepare(osRate);
         powerCore.prepare(osRate);
         reverb.prepare(baseFs);
         cabSim.prepare(baseFs);
+        diDcGuard.prepare(baseFs, 20.0, true);
 
         inputTrimGain.reset(baseFs, 0.015);
         outVolGain.reset(baseFs, 0.015);
-        cabMixSmooth.reset(baseFs, 0.015);
         powerSmooth.reset(baseFs, 0.020);
+        bypassWetSmooth.reset(baseFs, 0.015);
+        cabSwitchFade.reset(baseFs, 0.008);
 
-        const bool pwrOn = (pPowerOn->load() > 0.5f) && !circuitTampered.load(std::memory_order_relaxed);
-        const bool cabOn = pCabOn->load() > 0.5f;
+        const bool isBypassed = pBypass->load() > 0.5f;
+        const bool pwrOn      = (pPowerOn->load() > 0.5f) && !circuitTampered.load(std::memory_order_relaxed);
+        const bool cabOn      = pCabOn->load() > 0.5f;
 
         inputTrimGain.setCurrentAndTargetValue(juce::Decibels::decibelsToGain(pInputTrim->load()) * LunaticDSP::kInputRefCalibGain);
         outVolGain.setCurrentAndTargetValue(juce::Decibels::decibelsToGain(pOutVol->load()));
-        cabMixSmooth.setCurrentAndTargetValue(cabOn ? 1.0f : 0.0f);
         powerSmooth.setCurrentAndTargetValue(pwrOn ? 1.0f : 0.0f);
+        bypassWetSmooth.setCurrentAndTargetValue(isBypassed ? 0.0f : 1.0f);
+        cabSwitchFade.setCurrentAndTargetValue(1.0f);
 
-        wasPoweredOff  = !pwrOn;
-        cabWasActive   = cabOn;
-        prevRevWet1x   = 0.0f;
+        wasFullyBypassed = isBypassed;
+        wasPoweredOff    = !pwrOn;
+        stateInitialized = false;
+        lastCabOnState   = cabOn;
+        prevRevWet1x     = 0.0f;
 
         reverb.setControls(pRevSend->load() * 0.1f, pRevReturn->load() * 0.1f, true);
-
-        monoWorkBuffer.setSize(1, preparedMaxBlockSize, false, true, true);
-        revSendBuf1x.assign(static_cast<size_t>(preparedMaxBlockSize), 0.0f);
-        revRetBuf1x.assign(static_cast<size_t>(preparedMaxBlockSize), 0.0f);
-        setLatencySamples(totalLatency);
     }
 
     void releaseResources() override
@@ -2012,11 +2142,11 @@ public:
         const int numInCh      = getTotalNumInputChannels();
         const int numOutCh     = getTotalNumOutputChannels();
 
-        if (totalSamples <= 0 || numOutCh <= 0 || monoWorkBuffer.getNumSamples() <= 0)
+        if (totalSamples <= 0 || numOutCh <= 0 || monoWorkBuffer.getNumSamples() <= 0 || dryScratch.getNumSamples() <= 0)
             return;
 
         // Zero-allocation chunking protects against variable / oversized host buffers
-        const int maxChunk = std::min(preparedMaxBlockSize, monoWorkBuffer.getNumSamples());
+        const int maxChunk = std::min({ preparedMaxBlockSize, monoWorkBuffer.getNumSamples(), dryScratch.getNumSamples() });
         for (int offset = 0; offset < totalSamples; offset += maxChunk)
         {
             const int chunk = std::min(maxChunk, totalSamples - offset);
@@ -2060,37 +2190,119 @@ public:
     juce::AudioProcessorValueTreeState apvts;
 
 private:
+    void resetAllDspStates() noexcept
+    {
+        preampCore.reset();
+        powerCore.reset();
+        reverb.reset();
+        cabSim.reset();
+        diDcGuard.reset();
+        if (ampOversampler != nullptr) ampOversampler->reset();
+        prevRevWet1x = 0.0f;
+    }
+
     void processSubBlock(juce::AudioBuffer<float>& buffer, int startSample, int numSamples,
                          int numInCh, int numOutCh) noexcept
     {
+        const int activeOutCh = std::min({ numOutCh, buffer.getNumChannels(), 2 });
+        if (activeOutCh <= 0)
+            return;
+
+        for (int ch = activeOutCh; ch < std::min(numOutCh, buffer.getNumChannels()); ++ch)
+            buffer.clear(ch, startSample, numSamples);
+
+        // Latency-aligned dry delay buffer + entry NaN/Inf sanitization
+        for (int ch = 0; ch < activeOutCh; ++ch)
+        {
+            const int srcCh  = (ch < numInCh && ch < buffer.getNumChannels()) ? ch : 0;
+            const float* inP = (numInCh >= 1 && srcCh < buffer.getNumChannels())
+                                 ? buffer.getReadPointer(srcCh, startSample) : nullptr;
+            float* dryOutPtr = dryScratch.getWritePointer(ch);
+            auto& dBuf       = dryDelayBuf[ch];
+            size_t wIdx      = dryDelayWrite[ch];
+
+            if (reportedLatency > 0 && dBuf.size() == dryDelaySize)
+            {
+                for (int i = 0; i < numSamples; ++i)
+                {
+                    const float safeIn = (inP != nullptr && std::isfinite(inP[i])) ? inP[i] : 0.0f;
+                    dBuf[wIdx] = safeIn;
+                    const size_t rIdx = (wIdx + dryDelaySize - static_cast<size_t>(reportedLatency)) % dryDelaySize;
+                    dryOutPtr[i] = dBuf[rIdx];
+                    if (++wIdx >= dryDelaySize) wIdx = 0;
+                }
+            }
+            else
+            {
+                for (int i = 0; i < numSamples; ++i)
+                    dryOutPtr[i] = (inP != nullptr && std::isfinite(inP[i])) ? inP[i] : 0.0f;
+            }
+            dryDelayWrite[ch] = wIdx;
+        }
+
+        const bool isBypassed = pBypass->load() > 0.5f;
+        bypassWetSmooth.setTargetValue(isBypassed ? 0.0f : 1.0f);
+
+        // True Zero-CPU Host Bypass Path (Latency-Aligned Dry)
+        if (isBypassed && !bypassWetSmooth.isSmoothing() && bypassWetSmooth.getCurrentValue() < 1.0e-4f)
+        {
+            if (!wasFullyBypassed)
+            {
+                resetAllDspStates();
+                wasFullyBypassed = true;
+            }
+            uiPreampLevel.store(0.0f, std::memory_order_relaxed);
+            uiPowerLevel.store(0.0f, std::memory_order_relaxed);
+            for (int ch = 0; ch < activeOutCh; ++ch)
+                buffer.copyFrom(ch, startSample, dryScratch, ch, 0, numSamples);
+            return;
+        }
+        wasFullyBypassed = false;
+
         const bool powerOn = (pPowerOn->load() > 0.5f) && !circuitTampered.load(std::memory_order_relaxed);
         powerSmooth.setTargetValue(powerOn ? 1.0f : 0.0f);
 
-        // True zero-CPU idle skip when Power switch is OFF and ramp has settled
+        // True zero-CPU idle skip when Amp Power switch is OFF and ramp has settled
         if (!powerOn && !powerSmooth.isSmoothing() && powerSmooth.getCurrentValue() < 1.0e-5f)
         {
             if (!wasPoweredOff)
             {
-                preampCore.reset();
-                powerCore.reset();
-                reverb.reset();
-                cabSim.reset();
-                if (ampOversampler != nullptr) ampOversampler->reset();
+                resetAllDspStates();
                 wasPoweredOff = true;
-                cabWasActive  = false;
-                prevRevWet1x  = 0.0f;
             }
             uiPreampLevel.store(0.0f, std::memory_order_relaxed);
             uiPowerLevel.store(0.0f, std::memory_order_relaxed);
-            for (int ch = 0; ch < std::min(numOutCh, buffer.getNumChannels()); ++ch)
-                buffer.clear(ch, startSample, numSamples);
+
+            float* out0       = buffer.getWritePointer(0, startSample);
+            const float* dry0 = dryScratch.getReadPointer(0);
+            float* out1       = (activeOutCh >= 2) ? buffer.getWritePointer(1, startSample) : nullptr;
+            const float* dry1 = (activeOutCh >= 2) ? dryScratch.getReadPointer(1) : nullptr;
+
+            for (int i = 0; i < numSamples; ++i)
+            {
+                const float dryMix = 1.0f - bypassWetSmooth.getNextValue();
+                out0[i] = dry0[i] * dryMix;
+                if (out1 != nullptr)
+                    out1[i] = dry1[i] * dryMix;
+            }
             return;
         }
         wasPoweredOff = false;
 
+        const bool cabOn = pCabOn->load() > 0.5f;
+        if (!stateInitialized || cabOn != lastCabOnState)
+        {
+            cabSim.reset();
+            diDcGuard.reset();
+            if (stateInitialized)
+                cabSwitchFade.setCurrentAndTargetValue(0.0f);
+            cabSwitchFade.setTargetValue(1.0f);
+            stateInitialized = true;
+            lastCabOnState   = cabOn;
+        }
+
         inputTrimGain.setTargetValue(juce::Decibels::decibelsToGain(pInputTrim->load()) * LunaticDSP::kInputRefCalibGain);
         outVolGain.setTargetValue(juce::Decibels::decibelsToGain(pOutVol->load()));
-        cabMixSmooth.setTargetValue(pCabOn->load() > 0.5f ? 1.0f : 0.0f);
 
         float* monoPtr = monoWorkBuffer.getWritePointer(0);
         if (numInCh >= 2 && buffer.getNumChannels() >= 2)
@@ -2139,75 +2351,74 @@ private:
         reverb.setControls(pRevSend->load() * 0.1f, pRevReturn->load() * 0.1f, false);
 
         const bool runReverb = !reverb.isIdle();
-        const float railPreSnapshot = powerCore.getRailPre();
 
         juce::dsp::AudioBlock<float> monoBlock(
             monoWorkBuffer.getArrayOfWritePointers(), 1, static_cast<size_t>(numSamples));
 
-        // 1..3. SINGLE-PASS OVERSAMPLED AMP CORE (Preamp -> [Parallel 1x Reverb Tap] -> V2 -> PowerCore)
+        // 1..3. SINGLE-PASS OVERSAMPLED AMP CORE with Sample-Accurate B+4 Sag Sync
         float preBlockPeak = 0.0f;
         float pwrBlockPeak = 0.0f;
 
         auto runAmpChain = [&](float* ptr, size_t nOs) noexcept
         {
-            const size_t nBase = static_cast<size_t>(numSamples);
-            const size_t osM   = (nBase > 0 && nOs >= nBase) ? (nOs / nBase) : 1u;
+            const size_t nBase  = static_cast<size_t>(numSamples);
+            const size_t osM    = (nBase > 0 && nOs >= nBase) ? (nOs / nBase) : 1u;
+            const float  invOsM = 1.0f / static_cast<float>(osM);
 
             if (!runReverb)
             {
-                // Pure dry single-pass path: zero reverb overhead, zero extra phase shift!
                 prevRevWet1x = 0.0f;
-                for (size_t i = 0; i < nOs; ++i)
+                for (size_t b = 0; b < nBase; ++b)
                 {
-                    const float postV1b = preampCore.processPreFilter(ptr[i], railPreSnapshot);
-                    const float preOut  = preampCore.processStepFiltersAndV2(postV1b, railPreSnapshot);
-                    const float aPre = std::fabs(preOut);
-                    if (aPre > preBlockPeak) preBlockPeak = aPre;
+                    const float railPre = powerCore.getRailPre();
+                    float* subPtr = ptr + b * osM;
 
-                    const float pwrOut = powerCore.processSample(preOut);
-                    ptr[i] = pwrOut;
-                    const float aPwr = std::fabs(pwrOut);
-                    if (aPwr > pwrBlockPeak) pwrBlockPeak = aPwr;
+                    for (size_t k = 0; k < osM; ++k)
+                    {
+                        const float postV1b = preampCore.processPreFilter(subPtr[k], railPre);
+                        const float preOut  = preampCore.processStepFiltersAndV2(postV1b, railPre);
+                        const float aPre = std::fabs(preOut);
+                        if (aPre > preBlockPeak) preBlockPeak = aPre;
+
+                        const float pwrOut = powerCore.processSample(preOut);
+                        subPtr[k] = pwrOut;
+                        const float aPwr = std::fabs(pwrOut);
+                        if (aPwr > pwrBlockPeak) pwrBlockPeak = aPwr;
+                    }
                 }
                 return;
             }
 
-            // Authentic parallel reverb sidechain:
-            // Send tapped post-V1b (before 11-step filters), summed post-V2 (before Master/PowerCore)
-            const float invOsM = 1.0f / static_cast<float>(osM);
+            // Sample-by-sample synchronized Preamp(OS) -> Parallel Spring Reverb(1x) -> PowerCore(OS)
+            float dryOS[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
             for (size_t b = 0; b < nBase; ++b)
             {
-                float tapSum = 0.0f;
-                const size_t baseIdx = b * osM;
+                const float railPre = powerCore.getRailPre();
+                float* subPtr = ptr + b * osM;
+                float tapSum  = 0.0f;
+
                 for (size_t k = 0; k < osM; ++k)
                 {
-                    const float postV1b = preampCore.processPreFilter(ptr[baseIdx + k], railPreSnapshot);
+                    const float postV1b = preampCore.processPreFilter(subPtr[k], railPre);
                     tapSum += postV1b;
-                    const float preOut = preampCore.processStepFiltersAndV2(postV1b, railPreSnapshot);
-                    ptr[baseIdx + k] = preOut;
+                    const float preOut = preampCore.processStepFiltersAndV2(postV1b, railPre);
+                    if (k < 4u)
+                        dryOS[k] = preOut;
                     const float aPre = std::fabs(preOut);
                     if (aPre > preBlockPeak) preBlockPeak = aPre;
                 }
-                revSendBuf1x[b] = tapSum * invOsM;
-            }
 
-            // 1x native-rate 64-stage dispersive long-tank spring reverb
-            for (size_t b = 0; b < nBase; ++b)
-                revRetBuf1x[b] = reverb.processWetOnly(revSendBuf1x[b]);
-
-            // Linearly upsample bandlimited (<3.8 kHz) wet return into 4x path and drive PowerCore
-            for (size_t b = 0; b < nBase; ++b)
-            {
                 const float w0 = prevRevWet1x;
-                const float w1 = revRetBuf1x[b];
+                const float w1 = reverb.processWetOnly(tapSum * invOsM);
                 prevRevWet1x   = w1;
-                const size_t baseIdx = b * osM;
+
                 for (size_t k = 0; k < osM; ++k)
                 {
-                    const float frac = static_cast<float>(k + 1u) * invOsM;
-                    const float wet  = w0 + frac * (w1 - w0);
-                    const float pwrOut = powerCore.processSample(ptr[baseIdx + k] + wet);
-                    ptr[baseIdx + k] = pwrOut;
+                    const float frac   = static_cast<float>(k + 1u) * invOsM;
+                    const float wet    = w0 + frac * (w1 - w0);
+                    const float dryVal = (k < 4u) ? dryOS[k] : 0.0f;
+                    const float pwrOut = powerCore.processSample(dryVal + wet);
+                    subPtr[k] = pwrOut;
                     const float aPwr = std::fabs(pwrOut);
                     if (aPwr > pwrBlockPeak) pwrBlockPeak = aPwr;
                 }
@@ -2228,39 +2439,39 @@ private:
         uiPreampLevel.store(std::isfinite(preBlockPeak) ? std::min(preBlockPeak, 4.0f) : 0.0f, std::memory_order_relaxed);
         uiPowerLevel.store(std::isfinite(pwrBlockPeak)  ? std::min(pwrBlockPeak, 4.0f) : 0.0f, std::memory_order_relaxed);
 
-        // 4. 1x Native Rate Dynamic 4x12 Cab (Bypass-Skipped when OFF) -> Master Out -> Emergency Ceiling
-        // 0.38x scaling leaves generous +2.4 dB transient headroom so hot Strat/TS/Fuzz plucks never clip the ceiling!
+        // 4. 1x Native Rate Dynamic 4x12 Cab (or Pure DI 20 Hz Guard) -> Master Out -> Host Bypass Blend
+        float* out0       = buffer.getWritePointer(0, startSample);
+        const float* dry0 = dryScratch.getReadPointer(0);
+        float* out1       = (activeOutCh >= 2) ? buffer.getWritePointer(1, startSample) : nullptr;
+        const float* dry1 = (activeOutCh >= 2) ? dryScratch.getReadPointer(1) : nullptr;
+
         for (int i = 0; i < numSamples; ++i)
         {
             const float dryPwr = monoPtr[i];
-            const float cabMix = cabMixSmooth.getNextValue();
-            float sig = dryPwr;
+            const float sig    = cabOn ? cabSim.process(dryPwr) : diDcGuard.process(dryPwr);
 
-            if (cabMix > 1.0e-5f)
-            {
-                cabWasActive = true;
-                const float cabOut = cabSim.process(dryPwr);
-                sig = dryPwr + cabMix * (cabOut - dryPwr);
-            }
-            else if (cabWasActive)
-            {
-                cabSim.reset();
-                cabWasActive = false;
-            }
+            const float leveled = sig * outVolGain.getNextValue() * powerSmooth.getNextValue()
+                                * cabSwitchFade.getNextValue() * 0.38f;
+            const float ampOut  = LunaticDSP::transparentCeiling(leveled);
 
-            const float leveled = sig * outVolGain.getNextValue() * powerSmooth.getNextValue() * 0.38f;
-            const float outS    = LunaticDSP::transparentCeiling(leveled);
-            monoPtr[i] = std::isfinite(outS) ? outS : 0.0f;
+            const float wet    = bypassWetSmooth.getNextValue();
+            const float dryMix = 1.0f - wet;
+
+            const float y0 = dry0[i] * dryMix + ampOut * wet;
+            out0[i] = std::isfinite(y0) ? y0 : 0.0f;
+
+            if (out1 != nullptr)
+            {
+                const float y1 = dry1[i] * dryMix + ampOut * wet;
+                out1[i] = std::isfinite(y1) ? y1 : 0.0f;
+            }
         }
 
         preampCore.sanitize();
         powerCore.sanitize();
         reverb.sanitize();
         cabSim.sanitize();
-
-        const int outChannels = std::min(numOutCh, buffer.getNumChannels());
-        for (int ch = 0; ch < outChannels; ++ch)
-            buffer.copyFrom(ch, startSample, monoPtr, numSamples);
+        diDcGuard.sanitize();
     }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout()
@@ -2268,6 +2479,7 @@ private:
         using LunaticCompat::makeParamID;
         std::vector<std::unique_ptr<juce::RangedAudioParameter>> params;
 
+        params.push_back(std::make_unique<juce::AudioParameterBool>(makeParamID("bypass"), "Bypass", false));
         params.push_back(std::make_unique<juce::AudioParameterBool>(makeParamID("powerOn"), "Power", true));
         params.push_back(std::make_unique<juce::AudioParameterBool>(makeParamID("fetOn"), "FET Input", false));
         params.push_back(std::make_unique<juce::AudioParameterFloat>(makeParamID("fetGain"), "FET Gain", 0.0f, 10.0f, 4.5f));
@@ -2297,27 +2509,35 @@ private:
     }
 
     std::unique_ptr<juce::dsp::Oversampling<float>> ampOversampler;
-    bool   useOversampling      = true;
-    size_t osMultInt            = 4u;
-    int    preparedMaxBlockSize = 2048;
-    bool   wasPoweredOff        = false;
-    bool   cabWasActive         = true;
-    float  prevRevWet1x         = 0.0f;
+    bool  useOversampling      = true;
+    int   preparedMaxBlockSize = 2048;
+    int   reportedLatency      = 0;
+    bool  wasFullyBypassed     = false;
+    bool  wasPoweredOff        = false;
+    bool  stateInitialized     = false;
+    bool  lastCabOnState       = true;
+    float prevRevWet1x         = 0.0f;
 
     LunaticDSP::PreampCore           preampCore;
     LunaticDSP::PowerCore            powerCore;
     LunaticDSP::TubeSpringReverb     reverb;
     LunaticDSP::Closed4x12DynamicCab cabSim;
+    LunaticDSP::TptOnePole           diDcGuard;
 
+    std::vector<float>       dryDelayBuf[2];
+    size_t                   dryDelaySize = 32;
+    size_t                   dryDelayWrite[2] = { 0, 0 };
+    juce::AudioBuffer<float> dryScratch;
     juce::AudioBuffer<float> monoWorkBuffer;
-    std::vector<float>       revSendBuf1x;
-    std::vector<float>       revRetBuf1x;
 
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> inputTrimGain;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> outVolGain;
-    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> cabMixSmooth;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> powerSmooth;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bypassWetSmooth;
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> cabSwitchFade;
 
+    juce::AudioParameterBool* bypassParam = nullptr;
+    std::atomic<float>* pBypass     = nullptr;
     std::atomic<float>* pPowerOn    = nullptr;
     std::atomic<float>* pFetOn      = nullptr;
     std::atomic<float>* pFetGain    = nullptr;
@@ -3875,6 +4095,7 @@ public:
         updateControlAlphas();
 
         // Called AFTER all child components are created so resized() lays out every control
+        setOpaque(true);
         setSize(1160, 396);
     }
 
@@ -3886,83 +4107,31 @@ public:
 
     void paint(juce::Graphics& g) override
     {
-        g.fillAll(juce::Colour(0xff08090c));
-
-        auto drawRackChassis = [&g](float y, float h, float slotTop, float slotBot)
+        if (cachedBackground.isValid())
         {
-            juce::ColourGradient earGrad(juce::Colour(0xff14171c), 0.0f, y,
-                                         juce::Colour(0xff1e222a), 48.0f, y, false);
-            g.setGradientFill(earGrad);
-            g.fillRoundedRectangle(0.0f, y, 48.0f, h, 3.0f);
-            g.fillRoundedRectangle(1112.0f, y, 48.0f, h, 3.0f);
+            g.drawImage(cachedBackground,
+                        getLocalBounds().toFloat(),
+                        juce::RectanglePlacement::stretchToFit);
+        }
+        else
+        {
+            g.fillAll(juce::Colour(0xff08090c));
+        }
 
-            for (float sx : { 12.0f, 1126.0f })
-            {
-                for (float sy : { slotTop, slotBot })
-                {
-                    g.setColour(juce::Colour(0xff060709));
-                    g.fillRoundedRectangle(sx, sy, 22.0f, 12.0f, 6.0f);
-                    g.setColour(juce::Colour(0xff363c46));
-                    g.drawRoundedRectangle(sx, sy, 22.0f, 12.0f, 6.0f, 1.0f);
-                    LunaticUI::drawRackBolt(g, sx + 11.0f, sy + 6.0f);
-                }
-            }
+        const int  curPwrMode = processor.getPowerMode();
+        const bool tampered   = processor.isCircuitTampered();
 
-            juce::ColourGradient panelGrad(juce::Colour(0xff22262e), 46.0f, y,
-                                           juce::Colour(0xff101217), 46.0f, y + h, false);
-            g.setGradientFill(panelGrad);
-            g.fillRoundedRectangle(46.0f, y, 1068.0f, h, 2.5f);
-            g.setColour(juce::Colour(0xff343943));
-            g.drawRoundedRectangle(46.5f, y + 0.5f, 1067.0f, h - 1.0f, 2.0f, 1.0f);
-
-            g.setColour(juce::Colours::white.withAlpha(0.12f));
-            g.drawLine(47.0f, y + 1.2f, 1113.0f, y + 1.2f, 1.0f);
-
-            LunaticUI::drawPanelHexScrew(g, 56.0f, y + 11.0f);
-            LunaticUI::drawPanelHexScrew(g, 1104.0f, y + 11.0f);
-            LunaticUI::drawPanelHexScrew(g, 56.0f, y + h - 11.0f);
-            LunaticUI::drawPanelHexScrew(g, 1104.0f, y + h - 11.0f);
-        };
-
-        // 1. 2U Top Rack (Lunatic Tone Machine)
-        drawRackChassis(4.0f, 252.0f, 42.0f, 206.0f);
-
-        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.22f));
-        g.drawLine(60.0f, 42.0f, 1100.0f, 42.0f, 0.9f);
-        g.drawLine(60.0f, 226.0f, 1100.0f, 226.0f, 0.9f);
-
-        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.16f));
-        for (float x : { 134.0f, 258.0f, 382.0f, 572.0f, 708.0f, 844.0f, 984.0f })
-            g.drawLine(x, 50.0f, x, 218.0f, 0.9f);
-
-        g.setColour(juce::Colour(0xff9aa5b6));
-        g.setFont(LunaticCompat::makeFont(8.5f, true));
-        const std::array<std::pair<const char*, int>, 8> headers2U {{
-            { "INPUT", 97 }, { "PREAMP", 196 }, { "VOICING", 320 }, { "EQ", 477 },
-            { "FILTER", 640 }, { "REVERB", 776 }, { "OUTPUT", 914 }, { "POWER", 1044 }
-        }};
-        for (auto [txt, cx] : headers2U)
-            g.drawText(txt, cx - 44, 24, 88, 14, juce::Justification::centred);
-
-        g.setColour(juce::Colour(0xffe2e8f0));
-        g.setFont(LunaticCompat::makeFont(12.5f, true));
-        g.drawText("LUNATIC", 994, 54, 100, 18, juce::Justification::centred);
-        g.setColour(juce::Colour(0xff94a3b8));
-        g.setFont(LunaticCompat::makeFont(8.5f, true));
-        g.drawText("TONE MACHINE", 994, 72, 100, 14, juce::Justification::centred);
-        g.setColour(juce::Colour(LunaticUI::kSkyCore).withAlpha(0.42f));
-        g.drawLine(1008.0f, 92.0f, 1080.0f, 92.0f, 0.9f);
+        // 2U Dynamic Power Mode & Tamper Status Text
         g.setColour(juce::Colour(0xff64748b));
         g.setFont(LunaticCompat::makeFont(7.0f, true));
-        const int curPwrMode = processor.getPowerMode();
         g.drawText(curPwrMode == 2 ? "100W 6L6 MODULE" : (curPwrMode == 1 ? "150W PENT MODULE" : "150W UL MODULE"),
                    994, 96, 100, 12, juce::Justification::centred);
 
-        const bool tampered = processor.isCircuitTampered();
         g.drawText(curPwrMode == 2 ? juce::String::fromUTF8("100W TUBE PREAMP  \xc2\xb7  DIRECT LTP PI  \xc2\xb7  6L6GC POWER")
                            : (curPwrMode == 1 ? juce::String::fromUTF8("150W TUBE PREAMP  \xc2\xb7  12BH7 CF DRIVER  \xc2\xb7  6550A PENTODE")
                                               : juce::String::fromUTF8("150W TUBE PREAMP  \xc2\xb7  12BH7 CF DRIVER  \xc2\xb7  6550A UL POWER")),
-           68, 234, 460, 12, juce::Justification::centredLeft);
+                   68, 234, 460, 12, juce::Justification::centredLeft);
+
         if (tampered)
         {
             g.setColour(juce::Colour(0xffef4444));
@@ -3972,10 +4141,10 @@ public:
         {
             g.drawText(curPwrMode == 2 ? juce::String::fromUTF8("SERIES 100  \xc2\xb7  MK VII")
                            : juce::String::fromUTF8("SERIES 150  \xc2\xb7  MK VII"),
-           940, 234, 152, 12, juce::Justification::centredRight);
+                       940, 234, 152, 12, juce::Justification::centredRight);
         }
 
-        // Hidden Easter Egg: 2U X-Ray Chassis Cutaway (Transformers, Turret Board & Glowing Tubes)
+        // Hidden Easter Egg: 2U X-Ray Chassis Cutaway
         if (xrayAlpha > 0.002f)
         {
             const bool pwr = powerRocker ? powerRocker->isOn() : true;
@@ -3983,49 +4152,9 @@ public:
                                                tampered, goopNoticeFrames > 0, goopIntegrity, goopSparkFlash, curPwrMode);
         }
 
-        // 2. 1U Companion Rack (LUNALATOR)
-        drawRackChassis(270.0f, 122.0f, 286.0f, 364.0f);
-
-        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.22f));
-        g.drawLine(60.0f, 292.0f, 1100.0f, 292.0f, 0.9f);
-        g.drawLine(60.0f, 378.0f, 1100.0f, 378.0f, 0.9f);
-
-        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.16f));
-        for (float x : { 234.0f, 394.0f, 518.0f, 642.0f, 802.0f })
-            g.drawLine(x, 298.0f, x, 372.0f, 0.9f);
-
-        g.setColour(juce::Colour(0xff9aa5b6));
-        g.setFont(LunaticCompat::makeFont(8.5f, true));
-        const std::array<std::pair<const char*, int>, 6> headers1U {{
-            { "TUBE LOOP", 140 }, { "INPUT TRIM", 314 }, { "PWR MODE", 456 },
-            { "CAB SIM", 580 }, { "MASTER OUT", 722 }, { "BUFFER UNIT", 958 }
-        }};
-        for (auto [txt, cx] : headers1U)
-            g.drawText(txt, cx - 62, 276, 124, 12, juce::Justification::centred);
-
-        LunaticUI::drawChromeJackSocket(g, 104.0f, 330.0f);
-        LunaticUI::drawChromeJackSocket(g, 176.0f, 330.0f);
-        g.setColour(juce::Colour(0xffcfd7e3));
-        g.setFont(LunaticCompat::makeFont(8.2f, true));
-        g.drawText("SEND",   80,  358, 48, 12, juce::Justification::centred);
-        g.drawText("RETURN", 152, 358, 48, 12, juce::Justification::centred);
-
+        // 1U Dynamic Status LED & Label
         const float bCx = 958.0f;
-        g.setColour(juce::Colour(LunaticUI::kSkyBright).withAlpha(0.88f));
-        juce::Path crescent;
-        crescent.addCentredArc(bCx - 54.0f, 322.0f, 6.2f, 6.2f, 0.0f, 0.5f, juce::MathConstants<float>::twoPi - 0.5f, true);
-        crescent.addCentredArc(bCx - 51.0f, 322.0f, 4.8f, 4.8f, 0.0f, juce::MathConstants<float>::twoPi - 0.6f, 0.6f, false);
-        crescent.closeSubPath();
-        g.fillPath(crescent);
-
-        g.setColour(juce::Colour(0xffe2e8f0));
-        g.setFont(LunaticCompat::makeFont(14.0f, true));
-        g.drawText("LUNALATOR", static_cast<int>(bCx - 42), 313, 98, 18, juce::Justification::centred);
-        g.setColour(juce::Colour(0xff7c8798));
-        g.setFont(LunaticCompat::makeFont(7.0f, true));
-        g.drawText("TUBE BUFFER INTERFACE", static_cast<int>(bCx - 86), 334, 172, 12, juce::Justification::centred);
-
-        const bool pwr = powerRocker ? powerRocker->isOn() : true;
+        const bool  pwr = powerRocker ? powerRocker->isOn() : true;
         LunaticUI::drawSkyLed(g, bCx - 22.0f, 360.0f, 2.3f, pwr, tampered ? 0xffef4444u : LunaticUI::kSkyBright);
         g.setColour(tampered ? juce::Colour(0xffef4444) : juce::Colour(0xff9aa5b6));
         g.setFont(LunaticCompat::makeFont(7.5f, true));
@@ -4128,6 +4257,7 @@ public:
 
         outVolKnob.slider.setBounds(722 - 48, 331 - 34, 96, 68);
         outVolKnob.label.setBounds(722 - 40, 360, 80, 14);
+        rebuildStaticBackground();
     }
 
 private:
@@ -4320,7 +4450,132 @@ private:
     float goopIntegrity    = 1.0f;
     float goopSparkFlash   = 0.0f;
     int   goopNoticeFrames = 0;
+    void rebuildStaticBackground()
+    {
+        const int width  = getWidth();
+        const int height = getHeight();
+        if (width <= 0 || height <= 0)
+            return;
 
+        constexpr float kHiDpiScale = 2.0f;
+        cachedBackground = juce::Image(juce::Image::RGB,
+                                       static_cast<int>(width * kHiDpiScale),
+                                       static_cast<int>(height * kHiDpiScale),
+                                       true);
+        juce::Graphics g(cachedBackground);
+        g.addTransform(juce::AffineTransform::scale(kHiDpiScale));
+
+        g.fillAll(juce::Colour(0xff08090c));
+
+        auto drawRackChassis = [&g](float ry, float rh, float slotTop, float slotBot)
+        {
+            juce::ColourGradient earGrad(juce::Colour(0xff14171c), 0.0f, ry,
+                                         juce::Colour(0xff1e222a), 48.0f, ry, false);
+            g.setGradientFill(earGrad);
+            g.fillRoundedRectangle(0.0f, ry, 48.0f, rh, 3.0f);
+            g.fillRoundedRectangle(1112.0f, ry, 48.0f, rh, 3.0f);
+
+            for (float sx : { 12.0f, 1126.0f })
+            {
+                for (float sy : { slotTop, slotBot })
+                {
+                    g.setColour(juce::Colour(0xff060709));
+                    g.fillRoundedRectangle(sx, sy, 22.0f, 12.0f, 6.0f);
+                    g.setColour(juce::Colour(0xff363c46));
+                    g.drawRoundedRectangle(sx, sy, 22.0f, 12.0f, 6.0f, 1.0f);
+                    LunaticUI::drawRackBolt(g, sx + 11.0f, sy + 6.0f);
+                }
+            }
+
+            juce::ColourGradient panelGrad(juce::Colour(0xff22262e), 46.0f, ry,
+                                           juce::Colour(0xff101217), 46.0f, ry + rh, false);
+            g.setGradientFill(panelGrad);
+            g.fillRoundedRectangle(46.0f, ry, 1068.0f, rh, 2.5f);
+            g.setColour(juce::Colour(0xff343943));
+            g.drawRoundedRectangle(46.5f, ry + 0.5f, 1067.0f, rh - 1.0f, 2.0f, 1.0f);
+
+            g.setColour(juce::Colours::white.withAlpha(0.12f));
+            g.drawLine(47.0f, ry + 1.2f, 1113.0f, ry + 1.2f, 1.0f);
+
+            LunaticUI::drawPanelHexScrew(g, 56.0f, ry + 11.0f);
+            LunaticUI::drawPanelHexScrew(g, 1104.0f, ry + 11.0f);
+            LunaticUI::drawPanelHexScrew(g, 56.0f, ry + rh - 11.0f);
+            LunaticUI::drawPanelHexScrew(g, 1104.0f, ry + rh - 11.0f);
+        };
+
+        // 1. Static 2U Top Rack (Lunatic Tone Machine)
+        drawRackChassis(4.0f, 252.0f, 42.0f, 206.0f);
+
+        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.22f));
+        g.drawLine(60.0f, 42.0f, 1100.0f, 42.0f, 0.9f);
+        g.drawLine(60.0f, 226.0f, 1100.0f, 226.0f, 0.9f);
+
+        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.16f));
+        for (float x : { 134.0f, 258.0f, 382.0f, 572.0f, 708.0f, 844.0f, 984.0f })
+            g.drawLine(x, 50.0f, x, 218.0f, 0.9f);
+
+        g.setColour(juce::Colour(0xff9aa5b6));
+        g.setFont(LunaticCompat::makeFont(8.5f, true));
+        const std::array<std::pair<const char*, int>, 8> headers2U {{
+            { "INPUT", 97 }, { "PREAMP", 196 }, { "VOICING", 320 }, { "EQ", 477 },
+            { "FILTER", 640 }, { "REVERB", 776 }, { "OUTPUT", 914 }, { "POWER", 1044 }
+        }};
+        for (auto [txt, cx] : headers2U)
+            g.drawText(txt, cx - 44, 24, 88, 14, juce::Justification::centred);
+
+        g.setColour(juce::Colour(0xffe2e8f0));
+        g.setFont(LunaticCompat::makeFont(12.5f, true));
+        g.drawText("LUNATIC", 994, 54, 100, 18, juce::Justification::centred);
+        g.setColour(juce::Colour(0xff94a3b8));
+        g.setFont(LunaticCompat::makeFont(8.5f, true));
+        g.drawText("TONE MACHINE", 994, 72, 100, 14, juce::Justification::centred);
+        g.setColour(juce::Colour(LunaticUI::kSkyCore).withAlpha(0.42f));
+        g.drawLine(1008.0f, 92.0f, 1080.0f, 92.0f, 0.9f);
+
+        // 2. Static 1U Companion Rack (LUNALATOR)
+        drawRackChassis(270.0f, 122.0f, 286.0f, 364.0f);
+
+        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.22f));
+        g.drawLine(60.0f, 292.0f, 1100.0f, 292.0f, 0.9f);
+        g.drawLine(60.0f, 378.0f, 1100.0f, 378.0f, 0.9f);
+
+        g.setColour(juce::Colour(0xff94a3b8).withAlpha(0.16f));
+        for (float x : { 234.0f, 394.0f, 518.0f, 642.0f, 802.0f })
+            g.drawLine(x, 298.0f, x, 372.0f, 0.9f);
+
+        g.setColour(juce::Colour(0xff9aa5b6));
+        g.setFont(LunaticCompat::makeFont(8.5f, true));
+        const std::array<std::pair<const char*, int>, 6> headers1U {{
+            { "TUBE LOOP", 140 }, { "INPUT TRIM", 314 }, { "PWR MODE", 456 },
+            { "CAB SIM", 580 }, { "MASTER OUT", 722 }, { "BUFFER UNIT", 958 }
+        }};
+        for (auto [txt, cx] : headers1U)
+            g.drawText(txt, cx - 62, 276, 124, 12, juce::Justification::centred);
+
+        LunaticUI::drawChromeJackSocket(g, 104.0f, 330.0f);
+        LunaticUI::drawChromeJackSocket(g, 176.0f, 330.0f);
+        g.setColour(juce::Colour(0xffcfd7e3));
+        g.setFont(LunaticCompat::makeFont(8.2f, true));
+        g.drawText("SEND",   80,  358, 48, 12, juce::Justification::centred);
+        g.drawText("RETURN", 152, 358, 48, 12, juce::Justification::centred);
+
+        const float bCx = 958.0f;
+        g.setColour(juce::Colour(LunaticUI::kSkyBright).withAlpha(0.88f));
+        juce::Path crescent;
+        crescent.addCentredArc(bCx - 54.0f, 322.0f, 6.2f, 6.2f, 0.0f, 0.5f, juce::MathConstants<float>::twoPi - 0.5f, true);
+        crescent.addCentredArc(bCx - 51.0f, 322.0f, 4.8f, 4.8f, 0.0f, juce::MathConstants<float>::twoPi - 0.6f, 0.6f, false);
+        crescent.closeSubPath();
+        g.fillPath(crescent);
+
+        g.setColour(juce::Colour(0xffe2e8f0));
+        g.setFont(LunaticCompat::makeFont(14.0f, true));
+        g.drawText("LUNALATOR", static_cast<int>(bCx - 42), 313, 98, 18, juce::Justification::centred);
+        g.setColour(juce::Colour(0xff7c8798));
+        g.setFont(LunaticCompat::makeFont(7.0f, true));
+        g.drawText("TUBE BUFFER INTERFACE", static_cast<int>(bCx - 86), 334, 172, 12, juce::Justification::centred);
+    }
+
+    juce::Image cachedBackground;
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(LunaticToneMachineAudioProcessorEditor)
 };
 
