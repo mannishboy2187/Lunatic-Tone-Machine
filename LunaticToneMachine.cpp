@@ -656,6 +656,196 @@ private:
     double K[4][4] {};
 };
 
+// Authentic 11-Step Coupled Passive RC High & Low Filter Network (3-Node Closed-Form MNA)
+// - True V1b (38k) -> Passive Low Shelf (R_lo || C_lo / R_lo_gnd) -> Passive High Contour
+//   (R_hi || C_brt -> C_hi + R_floor || V2 Grid) ladder with real High x Low impedance coupling
+// - Charge-preserving parameter smoothing for completely click-free 11-step switching
+class MnaStepFilter
+{
+public:
+    void prepare(double sampleRate) noexcept
+    {
+        fs = std::max(16000.0, sampleRate);
+        ctrlInterval = std::max(8, static_cast<int>(std::round(fs / 6000.0)));
+        ctrlAlpha = 1.0 - std::exp(-static_cast<double>(ctrlInterval) / std::max(1.0, 0.008 * fs));
+        reset();
+        update(3, 9, true);
+    }
+
+    void reset() noexcept
+    {
+        scLo = scBrt = scHi = 0.0;
+        ctrlCounter = 0;
+    }
+
+    void sanitize() noexcept
+    {
+        scLo  = flushDenormal(scLo);
+        scBrt = flushDenormal(scBrt);
+        scHi  = flushDenormal(scHi);
+    }
+
+    void update(int highStep, int lowStep, bool snap = false) noexcept
+    {
+        // 11-Step Low Filter caps: Step 1 (tight bass cut) -> Step 9 (balanced ref) -> Step 11 (full open deep)
+        static constexpr std::array<double, 11> kCLo {
+            1.5e-9, 2.2e-9, 3.3e-9, 4.7e-9, 6.8e-9, 10.0e-9,
+            14.0e-9, 20.0e-9, 30.0e-9, 62.0e-9, 220.0e-9
+        };
+        // 11-Step High Filter shunt caps, series damping floor resistors & bright bypass caps
+        static constexpr std::array<double, 11> kCHi {
+            10.0e-12, 33.0e-12, 82.0e-12, 160.0e-12, 270.0e-12, 410.0e-12,
+            580.0e-12, 780.0e-12, 1.0e-9, 1.3e-9, 1.7e-9
+        };
+        static constexpr std::array<double, 11> kRFloor {
+            0.0, 0.0, 4700.0, 10000.0, 15000.0, 18000.0,
+            20000.0, 22000.0, 24000.0, 26000.0, 28000.0
+        };
+        static constexpr std::array<double, 11> kCBrt {
+            560.0e-12, 220.0e-12, 47.0e-12, 1.0e-12, 1.0e-12, 1.0e-12,
+            1.0e-12, 1.0e-12, 1.0e-12, 1.0e-12, 1.0e-12
+        };
+
+        const size_t hi = static_cast<size_t>(std::clamp(highStep - 1, 0, 10));
+        const size_t lo = static_cast<size_t>(std::clamp(lowStep  - 1, 0, 10));
+
+        tCLo    = kCLo[lo];
+        tCHi    = kCHi[hi];
+        tRFloor = kRFloor[hi];
+        tCBrt   = kCBrt[hi];
+
+        if (snap)
+        {
+            cCLo = tCLo; cCHi = tCHi; cRFloor = tRFloor; cCBrt = tCBrt;
+            recomputeMatrix(false);
+            isSettled = true;
+            ctrlCounter = 0;
+        }
+        else
+        {
+            isSettled = false;
+        }
+    }
+
+    inline float process(float in) noexcept
+    {
+        if (!isSettled)
+        {
+            if (++ctrlCounter >= ctrlInterval)
+            {
+                ctrlCounter = 0;
+                cCLo    += ctrlAlpha * (tCLo    - cCLo);
+                cCHi    += ctrlAlpha * (tCHi    - cCHi);
+                cRFloor += ctrlAlpha * (tRFloor - cRFloor);
+                cCBrt   += ctrlAlpha * (tCBrt   - cCBrt);
+
+                const double err = std::fabs(tCLo    - cCLo)    / 10.0e-9
+                                 + std::fabs(tCHi    - cCHi)    / 500.0e-12
+                                 + std::fabs(tRFloor - cRFloor) / 10000.0
+                                 + std::fabs(tCBrt   - cCBrt)   / 100.0e-12;
+                if (err < 1.0e-4)
+                {
+                    cCLo = tCLo; cCHi = tCHi; cRFloor = tRFloor; cCBrt = tCBrt;
+                    isSettled = true;
+                }
+                recomputeMatrix(true);
+            }
+        }
+
+        const double x     = std::isfinite(in) ? static_cast<double>(in) : 0.0;
+        const double vcLo  = k00 * x + k01 * scLo + k02 * scBrt + k03 * scHi;
+        const double vcBrt = k10 * x + k11 * scLo + k12 * scBrt + k13 * scHi;
+        const double v2    = k20 * x + k21 * scLo + k22 * scBrt + k23 * scHi;
+
+        const double vcHi  = alphaF * (v2 + cRFloor * scHi);
+
+        scLo  = 2.0 * GcLo  * vcLo  - scLo;
+        scBrt = 2.0 * GcBrt * vcBrt - scBrt;
+        scHi  = 2.0 * GcHi  * vcHi  - scHi;
+
+        // Unity-calibrated V2 passive insertion loss recovery (0.0 dB @ 1 kHz on default H=3, L=9)
+        return static_cast<float>(v2 * 1.6334);
+    }
+
+private:
+    void recomputeMatrix(bool preserveCapVoltage) noexcept
+    {
+        const double oldLo  = GcLo;
+        const double oldBrt = GcBrt;
+        const double oldHi  = GcHi;
+
+        GcLo  = 2.0 * cCLo  * fs;
+        GcBrt = 2.0 * cCBrt * fs;
+        GcHi  = 2.0 * cCHi  * fs;
+
+        if (preserveCapVoltage && oldLo > 0.0 && oldBrt > 0.0 && oldHi > 0.0)
+        {
+            scLo  *= (GcLo  / oldLo);
+            scBrt *= (GcBrt / oldBrt);
+            scHi  *= (GcHi  / oldHi);
+        }
+
+        constexpr double Gs    = 1.0 / 38000.0;
+        constexpr double gRLo  = 1.0 / 240000.0;
+        constexpr double gRLg  = 1.0 / 180000.0;
+        constexpr double gRHi  = 1.0 / 82000.0;
+        constexpr double gGrid = 1.0 / 330000.0;
+
+        const double gLo  = gRLo + GcLo;
+        const double gHi  = gRHi + GcBrt;
+        alphaF            = 1.0 / (1.0 + GcHi * cRFloor);
+        const double gOut = gGrid + GcHi * alphaF;
+
+        const double a = Gs + gLo;
+        const double b = gLo;
+        const double c = gLo + gRLg + gHi;
+        const double d = gHi;
+        const double e = gHi + gOut;
+
+        const double det = a * (c * e - d * d) - b * b * e;
+        if (std::fabs(det) < 1.0e-30)
+            return;
+        const double invDet = 1.0 / det;
+
+        const double m00 = (c * e - d * d) * invDet;
+        const double m01 = (b * e)         * invDet;
+        const double m02 = (b * d)         * invDet;
+        const double m11 = (a * e)         * invDet;
+        const double m12 = (a * d)         * invDet;
+        const double m22 = (a * c - b * b) * invDet;
+
+        k00 = (m00 - m01) * Gs;
+        k01 = (m00 - 2.0 * m01 + m11);
+        k02 = (m01 - m02 - m11 + m12);
+        k03 = (m02 - m12) * alphaF;
+
+        k10 = (m01 - m02) * Gs;
+        k11 = k02;
+        k12 = (m11 - 2.0 * m12 + m22);
+        k13 = (m12 - m22) * alphaF;
+
+        k20 = m02 * Gs;
+        k21 = (m02 - m12);
+        k22 = (m12 - m22);
+        k23 = m22 * alphaF;
+    }
+
+    double fs           = 192000.0;
+    int    ctrlInterval = 32;
+    int    ctrlCounter  = 0;
+    double ctrlAlpha    = 0.02;
+    bool   isSettled    = true;
+
+    double cCLo = 30.0e-9, cCHi = 82.0e-12, cRFloor = 4700.0, cCBrt = 47.0e-12;
+    double tCLo = 30.0e-9, tCHi = 82.0e-12, tRFloor = 4700.0, tCBrt = 47.0e-12;
+
+    double GcLo = 0.0, GcBrt = 0.0, GcHi = 0.0, alphaF = 1.0;
+    double scLo = 0.0, scBrt = 0.0, scHi = 0.0;
+    double k00 = 0.0, k01 = 0.0, k02 = 0.0, k03 = 0.0;
+    double k10 = 0.0, k11 = 0.0, k12 = 0.0, k13 = 0.0;
+    double k20 = 0.0, k21 = 0.0, k22 = 0.0, k23 = 0.0;
+};
+
 // Authentic 64-Stage Dispersive Long-Tank Tube Spring Reverb (1x Parallel Sidechain, ~2.5s RT60)
 // - Parallel Send tapped post-V1b (pre-step-filters), Wet Return summed post-V2 (pre-PowerCore)
 // - 12AT7 driver harmonic drip + lush 2.5s Accutronics-style long decay
@@ -1392,9 +1582,7 @@ public:
         shimmerFilter.setTarget(CytomicSVF::Mode::HighShelf, 4600.0, 0.707, 1.35, true);
         voice6L6Body.prepare(fs);
         voice6L6Body.setTarget(CytomicSVF::Mode::Bell, 420.0, 0.75, 0.0, true);
-        highStepLPF.prepare(fs, 10800.0, false);
-        highStepContour.prepare(fs);
-        lowStepShelf.prepare(fs);
+        stepFilter.prepare(fs);
 
         lnfbAtk = static_cast<float>(std::exp(-1.0 / (0.003 * fs)));
         lnfbRel = static_cast<float>(std::exp(-1.0 / (0.065 * fs)));
@@ -1418,7 +1606,7 @@ public:
         toneStack.reset();
         shineShelf.reset(); apolloWarmth.reset();
         lnfbBandLPF.reset(); lnfbSmoothLPF.reset();
-        shimmerFilter.reset(); voice6L6Body.reset(); highStepLPF.reset(); highStepContour.reset(); lowStepShelf.reset();
+        shimmerFilter.reset(); voice6L6Body.reset(); stepFilter.reset();
         adaaFet.reset();
         lnfbEnv = 0.0f;
         v1bFbState = 0.0f;
@@ -1434,7 +1622,7 @@ public:
         toneStack.sanitize();
         shineShelf.sanitize(); apolloWarmth.sanitize();
         lnfbBandLPF.sanitize(); lnfbSmoothLPF.sanitize();
-        shimmerFilter.sanitize(); voice6L6Body.sanitize(); highStepLPF.sanitize(); highStepContour.sanitize(); lowStepShelf.sanitize();
+        shimmerFilter.sanitize(); voice6L6Body.sanitize(); stepFilter.sanitize();
         lnfbEnv = flushDenormalF(lnfbEnv);
         v1bFbState = flushDenormalF(v1bFbState);
     }
@@ -1498,33 +1686,8 @@ public:
             apolloWarmth.setTarget(CytomicSVF::Mode::Bell, 235.0, 0.75, 2.0, forceUpdate);
         }
 
-        if (forceUpdate || p.lowFilter != last.lowFilter)
-        {
-            // Authentic 11-step Low Filter contour (step 6 = flat 0 dB, 1..5 tight cut, 7..11 warm authority)
-            static constexpr std::array<double, 11> lowDb { -7.5, -6.5, -5.5, -4.5, -3.5, -2.5, -1.6, -0.8, 0.0, 0.6, 1.2 };
-            static constexpr std::array<double, 11> lowFc { 175., 160., 148., 136., 126., 118., 110., 104., 98., 92., 86. };
-            const size_t idx = static_cast<size_t>(std::clamp(p.lowFilter - 1, 0, 10));
-            lowStepShelf.setTarget(CytomicSVF::Mode::LowShelf, lowFc[idx], 0.70, lowDb[idx], forceUpdate);
-        }
-
-        if (forceUpdate || p.highFilter != last.highFilter)
-        {
-            // Authentic 11-step High Filter: progressive RC rolloff + subtle resonant contour shift
-            // Steps 1..3 = open glass sparkle; Steps 4..6 = SRV/Fuzz sweet spot; Steps 7..11 = smooth velvet rolloff
-            static constexpr std::array<double, 11> highFc {
-                18000.0, 14000.0, 11000.0, 8500.0, 6600.0, 5200.0, 4150.0, 3400.0, 2850.0, 2450.0, 2100.0
-            };
-            static constexpr std::array<double, 11> contourFc {
-                5400.0, 4600.0, 3900.0, 3300.0, 2800.0, 2400.0, 2100.0, 1850.0, 1650.0, 1500.0, 1350.0
-            };
-            static constexpr std::array<double, 11> contourDb {
-                +1.4, +0.9, +0.4, 0.0, 0.0, +0.3, +0.5, +0.6, +0.5, +0.4, +0.3
-            };
-            const size_t idx = static_cast<size_t>(std::clamp(p.highFilter - 1, 0, 10));
-            highStepLPF.setCutoff(highFc[idx], forceUpdate);
-            highStepContour.setTarget(CytomicSVF::Mode::Bell, contourFc[idx], 1.15, contourDb[idx], forceUpdate);
-        }
-
+        if (forceUpdate || p.highFilter != last.highFilter || p.lowFilter != last.lowFilter)
+            stepFilter.update(p.highFilter, p.lowFilter, forceUpdate);
         last = p;
         forceUpdate = false;
     }
@@ -1658,9 +1821,7 @@ public:
     // Part B: 11-Step Resonant High & Low Filters -> Dedicated V2 Filter Recovery Triode
     inline float processStepFiltersAndV2(float postV1b, float railPre) noexcept
     {
-        float x = highStepLPF.process(postV1b);
-        x = highStepContour.process(x);
-        x = lowStepShelf.process(x);
+        const float x = stepFilter.process(postV1b);
 
         // Dedicated V2 12AX7 Filter Recovery Triode (ultra-linear in 150W modes; warm harmonic bloom in 100W 6L6 mode)
         const float m6 = mode6L6Smooth.current;
@@ -1688,13 +1849,14 @@ private:
     bool      apolloWasActive = false;
     bool      shineWasActive  = false;
 
-    TptOnePole   inputGridLPF, analogNoiseLPF, fetHPF, fetDrainHPF, lnfbBandLPF, highStepLPF;
-    uint32_t     noiseSeed = 0x2468ace1u;
-    uint32_t     humRenorm = 0u;
-    float        humStep = 0.002f, humCos = 1.0f, humSin = 0.0f, humDCos = 1.0f, humDSin = 0.0f;
-    TriodeStage  v1aStage, v1bStage, v2RecoveryStage;
-    MnaToneStack toneStack;
-    CytomicSVF   shineShelf, apolloWarmth, lnfbSmoothLPF, shimmerFilter, voice6L6Body, highStepContour, lowStepShelf;
+    TptOnePole    inputGridLPF, analogNoiseLPF, fetHPF, fetDrainHPF, lnfbBandLPF;
+    uint32_t      noiseSeed = 0x2468ace1u;
+    uint32_t      humRenorm = 0u;
+    float         humStep = 0.002f, humCos = 1.0f, humSin = 0.0f, humDCos = 1.0f, humDSin = 0.0f;
+    TriodeStage   v1aStage, v1bStage, v2RecoveryStage;
+    MnaToneStack  toneStack;
+    MnaStepFilter stepFilter;
+    CytomicSVF    shineShelf, apolloWarmth, lnfbSmoothLPF, shimmerFilter, voice6L6Body;
     AdaaTanh     adaaFet;
 
     OnePoleSmooth fetMixSmooth, fetDriveSmooth, volGainSmooth, shineMixSmooth, apolloMixSmooth, mode6L6Smooth;
@@ -1714,6 +1876,7 @@ public:
         fs = std::max(16000.0, osRate);
 
         ulScreenLPF.prepare(fs, 16500.0, false);
+        reactLoadLPF.prepare(fs, 5500.0, false);
         otFluxLPF.prepare(fs, 95.0, false);
         otHfLeakLPF.prepare(fs, 16000.0, false);
         otSubTightHPF.prepare(fs, 24.0, true);
@@ -1738,8 +1901,10 @@ public:
 
         cfAtk  = static_cast<float>(std::exp(-1.0 / (0.0090 * fs)));
         cfRel  = static_cast<float>(std::exp(-1.0 / (0.048  * fs)));
-        scrAtk = static_cast<float>(std::exp(-1.0 / (0.004  * fs)));
-        scrRel = static_cast<float>(std::exp(-1.0 / (0.060  * fs)));
+        scrAtk     = static_cast<float>(std::exp(-1.0 / (0.004   * fs)));
+        scrRel     = static_cast<float>(std::exp(-1.0 / (0.060   * fs)));
+        scrInstAtk = static_cast<float>(std::exp(-1.0 / (0.00035 * fs)));
+        scrInstRel = static_cast<float>(std::exp(-1.0 / (0.00320 * fs)));
 
         jaRelaxAlpha = 1.0 - std::exp(-1.0 / std::max(1.0, 0.000113 * fs));
         jaLeakCoeff  = std::exp(-1.0 / (0.065 * fs));
@@ -1757,7 +1922,7 @@ public:
 
     void reset() noexcept
     {
-        ulScreenLPF.reset(); otFluxLPF.reset(); otHfLeakLPF.reset(); otSubTightHPF.reset(); outDcBlock.reset();
+        ulScreenLPF.reset(); reactLoadLPF.reset(); otFluxLPF.reset(); otHfLeakLPF.reset(); otSubTightHPF.reset(); outDcBlock.reset();
         ulResPeak.reset(); ulMidDip.reset(); ulInductance.reset();
         gnfbLPF.reset(); gnfbPresenceCut.reset();
 
@@ -1769,27 +1934,32 @@ public:
         b1Sag = b2Sag = b3Sag = b4Sag = 0.0f;
         cfEnv = 0.0f;
         scrEnv = 0.0f;
+        scrInstPos = scrInstNeg = 0.0f;
         otFbState = 0.0f;
         otPrevH   = 0.0f;
         otMirr    = 0.0f;
-        ulScreenState = 0.0f;
+        ulScreenState  = 0.0f;
+        reactLoadState = 0.0f;
         ripCos = 1.0f; ripSin = 0.0f; ripRenorm = 0u;
     }
 
     void sanitize() noexcept
     {
-        ulScreenLPF.sanitize(); otFluxLPF.sanitize(); otHfLeakLPF.sanitize(); otSubTightHPF.sanitize(); outDcBlock.sanitize();
+        ulScreenLPF.sanitize(); reactLoadLPF.sanitize(); otFluxLPF.sanitize(); otHfLeakLPF.sanitize(); otSubTightHPF.sanitize(); outDcBlock.sanitize();
         ulResPeak.sanitize(); ulMidDip.sanitize(); ulInductance.sanitize();
         gnfbLPF.sanitize(); gnfbPresenceCut.sanitize();
 
         b1Sag = flushDenormalF(b1Sag); b2Sag = flushDenormalF(b2Sag);
         b3Sag = flushDenormalF(b3Sag); b4Sag = flushDenormalF(b4Sag);
         cfEnv  = flushDenormalF(cfEnv);
-        scrEnv = flushDenormalF(scrEnv);
-        otFbState     = flushDenormalF(otFbState);
-        otPrevH       = flushDenormalF(otPrevH);
-        otMirr        = flushDenormalF(otMirr);
-        ulScreenState = flushDenormalF(ulScreenState);
+        scrEnv     = flushDenormalF(scrEnv);
+        scrInstPos = flushDenormalF(scrInstPos);
+        scrInstNeg = flushDenormalF(scrInstNeg);
+        otFbState      = flushDenormalF(otFbState);
+        otPrevH        = flushDenormalF(otPrevH);
+        otMirr         = flushDenormalF(otMirr);
+        ulScreenState  = flushDenormalF(ulScreenState);
+        reactLoadState = flushDenormalF(reactLoadState);
     }
 
     void updateParameters(const AmpParams& p) noexcept
@@ -1931,27 +2101,63 @@ public:
         const double screenDrive  = 0.25 + 0.75 * static_cast<double>(screenRail);
         const double sc           = (static_cast<double>(ulDrive) * openLoopDrive * screenDrive) / pwrPlateHead;
 
-        // Authentic 6550A Pentode #007 knee (0.24) + matched-pair harmonic asymmetry
-        const double kneeT    = 0.460 * static_cast<double>(wUL)
-                              + 0.240 * static_cast<double>(wPent)
-                              + 0.060 * static_cast<double>(w6L6);
-        const double kPosGain = 1.040 * static_cast<double>(wUL)
-                              + 1.060 * static_cast<double>(wPent)
-                              + 1.080 * static_cast<double>(w6L6);
-        const double kNegGain = 0.965 * static_cast<double>(wUL)
-                              + 0.945 * static_cast<double>(wPent)
-                              + 0.925 * static_cast<double>(w6L6);
+        // Authentic 6550A / 6L6GC knee + Elliptical Reactive Loadline + Instantaneous Screen Knee Collapse
+        const double baseKneeT = 0.460 * static_cast<double>(wUL)
+                               + 0.240 * static_cast<double>(wPent)
+                               + 0.060 * static_cast<double>(w6L6);
+        const double kPosGain  = 1.040 * static_cast<double>(wUL)
+                               + 1.060 * static_cast<double>(wPent)
+                               + 1.080 * static_cast<double>(w6L6);
+        const double kNegGain  = 0.965 * static_cast<double>(wUL)
+                               + 0.945 * static_cast<double>(wPent)
+                               + 0.925 * static_cast<double>(w6L6);
 
         constexpr double kAbOverlapSq = 0.032;
         constexpr double kIdleHalf    = 0.0894427191;
-        const double kBiasDc = AdaaLinearKnee::eval(kIdleHalf * kPosGain, kneeT)
-                             - AdaaLinearKnee::eval(kIdleHalf * kNegGain, kneeT);
+        const double kBiasDc = AdaaLinearKnee::eval(kIdleHalf * kPosGain, baseKneeT)
+                             - AdaaLinearKnee::eval(kIdleHalf * kNegGain, baseKneeT);
         const double rad  = std::sqrt(sc * sc + kAbOverlapSq);
         const double sPos = 0.5 * ( sc + rad);
         const double sNeg = 0.5 * (-sc + rad);
 
-        const double posBranch = static_cast<double>(adaa6550Pos.process(sPos * kPosGain, kneeT));
-        const double negBranch = static_cast<double>(adaa6550Neg.process(sNeg * kNegGain, kneeT));
+        // Reactive 4x12 speaker impedance deviation modulates instantaneous plate headroom (small-signal invariant!)
+        const double reactCoupling = 0.24 * static_cast<double>(wUL)
+                                   + 0.48 * static_cast<double>(wPent)
+                                   + 0.62 * static_cast<double>(w6L6);
+        const double reactNorm = std::clamp((static_cast<double>(reactLoadState) / std::max(0.25, pwrPlateHead)) * reactCoupling,
+                                            -0.35, 0.35);
+        const double headPos   = std::clamp(1.0 - reactNorm, 0.72, 1.22);
+        const double headNeg   = std::clamp(1.0 + reactNorm, 0.72, 1.22);
+
+        // Fast intra-cycle screen-grid current spike across R_g2 softens knee & adds chewy peak compression
+        const double kneeOnset    = 0.30 + 0.45 * baseKneeT;
+        const double kneeDropSens = 0.35 * static_cast<double>(wUL)
+                                  + 0.58 * static_cast<double>(wPent)
+                                  + 0.85 * static_cast<double>(w6L6);
+        const double scrGmSens    = 0.08 * static_cast<double>(wUL)
+                                  + 0.14 * static_cast<double>(wPent)
+                                  + 0.22 * static_cast<double>(w6L6);
+
+        const float exPos = static_cast<float>(std::clamp((sPos * kPosGain) / headPos - kneeOnset, 0.0, 2.0));
+        const float exNeg = static_cast<float>(std::clamp((sNeg * kNegGain) / headNeg - kneeOnset, 0.0, 2.0));
+        const float cPos  = (exPos > scrInstPos) ? scrInstAtk : scrInstRel;
+        const float cNeg  = (exNeg > scrInstNeg) ? scrInstAtk : scrInstRel;
+        scrInstPos = cPos * scrInstPos + (1.0f - cPos) * exPos;
+        scrInstNeg = cNeg * scrInstNeg + (1.0f - cNeg) * exNeg;
+
+        const double b2KneeDrop = (1.0 - static_cast<double>(screenRail))
+                                * (0.40 * static_cast<double>(wUL)
+                                 + 0.70 * static_cast<double>(wPent)
+                                 + 0.90 * static_cast<double>(w6L6));
+        const double kneePos = std::clamp(baseKneeT * (1.0 - std::clamp(static_cast<double>(scrInstPos) * kneeDropSens + b2KneeDrop, 0.0, 0.82)),
+                                          0.02, 0.85);
+        const double kneeNeg = std::clamp(baseKneeT * (1.0 - std::clamp(static_cast<double>(scrInstNeg) * kneeDropSens + b2KneeDrop, 0.0, 0.82)),
+                                          0.02, 0.85);
+        const double scrGmPos = 1.0 / (1.0 + static_cast<double>(scrInstPos) * scrGmSens);
+        const double scrGmNeg = 1.0 / (1.0 + static_cast<double>(scrInstNeg) * scrGmSens);
+
+        const double posBranch = static_cast<double>(adaa6550Pos.process((sPos * kPosGain * scrGmPos) / headPos, kneePos)) * headPos;
+        const double negBranch = static_cast<double>(adaa6550Neg.process((sNeg * kNegGain * scrGmNeg) / headNeg, kneeNeg)) * headNeg;
         const float  pwrOut    = static_cast<float>((posBranch - negBranch - kBiasDc) * pwrPlateHead);
         ulScreenState          = ulScreenLPF.process(pwrOut * 0.40f);
 
@@ -1979,14 +2185,15 @@ public:
         const double dmIrr   = (dir * deltaM > 0.0) ? (deltaM * pinStep) : (deltaM * 0.08 * pinStep);
         otMirr = static_cast<float>(std::clamp((static_cast<double>(otMirr) + dmIrr) * jaLeakCoeff, -1.35, 1.35));
 
-        const float lfSat = static_cast<float>((0.72 * mAn + 0.28 * static_cast<double>(otMirr))) / static_cast<float>(kOtScale);
-        float otOut = otHfLeakLPF.process(otSubTightHPF.process(lfSat + hfPass));
+        const float lfSat    = static_cast<float>((0.72 * mAn + 0.28 * static_cast<double>(otMirr))) / static_cast<float>(kOtScale);
+        const float otPreSpk = otHfLeakLPF.process(otSubTightHPF.process(lfSat + hfPass));
 
-        // 5. Reactive 4x12 Speaker Impedance Inside Global NFB Loop + Output 8 Hz DC Blocker
-        otOut = ulResPeak.process(otOut);
+        // 5. Reactive 4x12 Speaker Impedance Inside Global NFB Loop + Loadline Feedback Capture + 8 Hz DC Blocker
+        float otOut = ulResPeak.process(otPreSpk);
         otOut = ulMidDip.process(otOut);
         otOut = ulInductance.process(otOut);
-        otFbState = otOut;
+        otFbState      = otOut;
+        reactLoadState = reactLoadLPF.process(otOut - otPreSpk);
 
         return outDcBlock.process(otOut);
     }
@@ -1999,7 +2206,7 @@ private:
     float  lastPresence  = -1.0f;
     int    lastPowerMode = -1;
 
-    TptOnePole ulScreenLPF, otFluxLPF, otHfLeakLPF, otSubTightHPF, outDcBlock, gnfbLPF;
+    TptOnePole ulScreenLPF, reactLoadLPF, otFluxLPF, otHfLeakLPF, otSubTightHPF, outDcBlock, gnfbLPF;
     CytomicSVF ulResPeak, ulMidDip, ulInductance, gnfbPresenceCut;
 
     AdaaTanh       adaaPiPos, adaaPiNeg, adaaCfPos, adaaCfNeg, adaaOtFlux;
@@ -2011,7 +2218,8 @@ private:
     float b1Sag = 0.0f, b2Sag = 0.0f, b3Sag = 0.0f, b4Sag = 0.0f;
     float cfAtk = 0.99f, cfRel = 0.999f, cfEnv = 0.0f;
     float scrAtk = 0.99f, scrRel = 0.999f, scrEnv = 0.0f;
-    float otFbState = 0.0f, otPrevH = 0.0f, otMirr = 0.0f, ulScreenState = 0.0f;
+    float scrInstAtk = 0.98f, scrInstRel = 0.998f, scrInstPos = 0.0f, scrInstNeg = 0.0f;
+    float otFbState = 0.0f, otPrevH = 0.0f, otMirr = 0.0f, ulScreenState = 0.0f, reactLoadState = 0.0f;
     float ripCos = 1.0f, ripSin = 0.0f, ripDCos = 1.0f, ripDSin = 0.0f;
     uint32_t ripRenorm = 0u;
 };
