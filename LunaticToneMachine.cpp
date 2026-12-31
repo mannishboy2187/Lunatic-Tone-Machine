@@ -3,7 +3,7 @@
     LunaticToneMachine.cpp — MK VII Analog Realism Edition (150W 6550A UL / 150W Pentode / 100W 6L6GC)
     Single-File Consolidated JUCE Audio Plugin (VST3 / AU / Standalone)
 
-    Architecture (Authentic 150W Steel String Singer #007 Topology):
+    Architecture (Authentic 150W S■■■■ S■■■■■ S■■■■■ #007 Topology):
       - 2U Top Rack  : LUNATIC TONE MACHINE (SSS #007)
                        (Adaptive 4x/2x/1x OS -> ~176.4 / 192 kHz Core)
                        [Preamp OS]  Switchable JFET Boost -> High-B+ 12AX7 V1a
@@ -99,6 +99,9 @@ inline double timeConstantToAlpha(double tauSeconds, double sampleRate) noexcept
 // Emergency-only safety ceiling (leaves 0..0.94 completely untouched for full 150W transient attack)
 inline float transparentCeiling(float x) noexcept
 {
+    if (!std::isfinite(x))
+        return 0.0f;
+
     constexpr float thresh = 0.94f;
     constexpr float limit  = 0.992f;
     const float ax = std::fabs(x);
@@ -126,12 +129,16 @@ struct AdaaTanh
 
     static inline double antideriv(double x) noexcept
     {
+        if (!std::isfinite(x))
+            return 0.0;
         const double ax = std::fabs(x);
         return ax + std::log1p(std::exp(-2.0 * ax)) - kLn2;
     }
 
     inline float process(double x) noexcept
     {
+        if (!std::isfinite(x))
+            x = 0.0;
         const double f1 = antideriv(x);
         if (!primed)
         {
@@ -172,6 +179,8 @@ struct AdaaLinearKnee
 
     static inline double eval(double x, double t) noexcept
     {
+        if (!std::isfinite(x))
+            return 0.0;
         const double ax = std::fabs(x);
         if (ax <= t)
             return x;
@@ -182,6 +191,8 @@ struct AdaaLinearKnee
 
     static inline double antideriv(double x, double t) noexcept
     {
+        if (!std::isfinite(x))
+            return 0.0;
         const double ax = std::fabs(x);
         if (ax <= t)
             return 0.5 * ax * ax;
@@ -193,6 +204,8 @@ struct AdaaLinearKnee
 
     inline float process(double x, double kneeT) noexcept
     {
+        if (!std::isfinite(x))
+            x = 0.0;
         const double t  = std::clamp(kneeT, 0.0, 0.85);
         const double f1 = antideriv(x, t);
         if (!primed)
@@ -245,6 +258,8 @@ public:
 
     inline float process(float in) noexcept
     {
+        if (!std::isfinite(in))
+            in = 0.0f;
         g += smoothAlpha * (tG - g);
         const double x  = static_cast<double>(in);
         const double v  = (x - state) * g;
@@ -345,6 +360,8 @@ public:
 
     inline float process(float in) noexcept
     {
+        if (!std::isfinite(in))
+            in = 0.0f;
         g  += smoothAlpha * (tG  - g);
         k  += smoothAlpha * (tK  - k);
         m0 += smoothAlpha * (tM0 - m0);
@@ -486,7 +503,7 @@ public:
             }
         }
 
-        const double x   = static_cast<double>(in);
+        const double x   = std::isfinite(in) ? static_cast<double>(in) : 0.0;
         const double vc1 = K[0][0] * x + K[0][1] * sc1 + K[0][2] * sc2 + K[0][3] * sc3;
         const double vc2 = K[1][0] * x + K[1][1] * sc1 + K[1][2] * sc2 + K[1][3] * sc3;
         const double vc3 = K[2][0] * x + K[2][1] * sc1 + K[2][2] * sc2 + K[2][3] * sc3;
@@ -652,9 +669,29 @@ public:
         preHPF.prepare(fs);
         preHPF.setTarget(CytomicSVF::Mode::HighPass, 195.0, 0.707, 0.0, true);
         preLPF.prepare(fs, 4600.0, false);
+        drvDcHPF.prepare(fs, 80.0, true);
         tankTiltLPF.prepare(fs, 3800.0, false);
         tankDripPeak.prepare(fs);
         tankDripPeak.setTarget(CytomicSVF::Mode::Bell, 2350.0, 2.2, 2.2, true);
+        outDcHPF.prepare(fs, 120.0, true);
+
+        drvBiasOff = std::tanh(kDrvBias);
+
+        // Sample-rate invariant 64-stage dispersion & damping poles (referenced to 48 kHz)
+        auto calcDispCoeff = [this](double coeffAt48k) noexcept -> float
+        {
+            const double k48 = (1.0 - coeffAt48k) / (1.0 + coeffAt48k);
+            const double fc  = (48000.0 / kPi) * std::atan(k48);
+            const double k   = std::tan(std::min(kPi * fc / fs, 1.45));
+            return static_cast<float>(std::clamp((1.0 - k) / (1.0 + k), 0.05, 0.96));
+        };
+        dispCoeffA = calcDispCoeff(0.67);
+        dispCoeffB = calcDispCoeff(0.72);
+
+        const double srRatio = 48000.0 / fs;
+        dampPoleA    = static_cast<float>(std::pow(0.22, srRatio));
+        dampPoleB    = static_cast<float>(std::pow(0.25, srRatio));
+        dampPoleBody = static_cast<float>(std::pow(0.28, srRatio));
 
         sendSmooth.prepare(fs, 0.012);
         returnSmooth.prepare(fs, 0.012);
@@ -663,24 +700,26 @@ public:
         const std::array<double, 4> delayMs { 35.1, 42.3, 29.7, 51.4 };
         for (size_t i = 0; i < 4; ++i)
         {
-            const size_t len = std::max<size_t>(32, static_cast<size_t>(delayMs[i] * 0.001 * fs));
+            const size_t len = std::max<size_t>(32, static_cast<size_t>(std::round(delayMs[i] * 0.001 * fs)));
             delayBuf[i].assign(len, 0.0f);
             delayIdx[i] = 0;
             dampLP[i] = 0.0f;
         }
 
-        dispStateA.fill(0.0f);
-        dispStateB.fill(0.0f);
-        wasActive = false;
+        reset();
     }
 
     void reset() noexcept
     {
         preHPF.reset();
         preLPF.reset();
+        drvDcHPF.reset();
         tankTiltLPF.reset();
         tankDripPeak.reset();
+        outDcHPF.reset();
+        driverSat.reset();
         for (auto& b : delayBuf) std::fill(b.begin(), b.end(), 0.0f);
+        delayIdx.fill(0);
         dampLP.fill(0.0f);
         dispStateA.fill(0.0f);
         dispStateB.fill(0.0f);
@@ -691,8 +730,10 @@ public:
     {
         preHPF.sanitize();
         preLPF.sanitize();
+        drvDcHPF.sanitize();
         tankTiltLPF.sanitize();
         tankDripPeak.sanitize();
+        outDcHPF.sanitize();
         for (auto& v : dampLP)     v = flushDenormalF(v);
         for (auto& v : dispStateA) v = flushDenormalF(v);
         for (auto& v : dispStateB) v = flushDenormalF(v);
@@ -723,7 +764,7 @@ public:
         const float send = sendSmooth.next();
         const float ret  = returnSmooth.next();
 
-        if (ret < 1.0e-5f)
+        if (ret < 1.0e-5f || delayBuf[0].empty())
         {
             if (wasActive)
                 reset();
@@ -731,15 +772,21 @@ public:
         }
         wasActive = true;
 
+        if (!std::isfinite(sendIn))
+            sendIn = 0.0f;
+
         const float filtered = preLPF.process(preHPF.process(sendIn));
-        // 12AT7 reverb driver transformer-coupled asymmetric warmth & splash
-        const float drive = (send > 0.0005f)
-            ? (std::tanh(filtered * (send * 2.40f) + 0.055f * filtered * filtered) * 0.78f)
-            : 0.0f;
+
+        // Pure 1x ADAA-1 DC-biased 12AT7 driver (zero wavefolding, zero 1x aliasing, clean zero at send=0)
+        const double drvIn    = static_cast<double>(filtered) * (static_cast<double>(send) * 2.40);
+        const double driveRaw = (static_cast<double>(driverSat.process(drvIn + kDrvBias)) - drvBiasOff) * 0.78;
+
+        // 80 Hz reverb transformer AC coupling (blocks DC amplification in feedback tank)
+        const float drive = drvDcHPF.process(static_cast<float>(driveRaw));
 
         // Spring A (32-stage dispersive allpass chain, long ~2.5s decay)
         float springA = drive + dampLP[0] * 0.878f;
-        constexpr float coeffA = 0.67f;
+        const float coeffA = dispCoeffA;
         for (size_t s = 0; s < kDispStages; ++s)
         {
             const float z = dispStateA[s];
@@ -750,11 +797,11 @@ public:
         const float outA = delayBuf[0][delayIdx[0]];
         delayBuf[0][delayIdx[0]] = springA;
         if (++delayIdx[0] >= delayBuf[0].size()) delayIdx[0] = 0;
-        dampLP[0] = outA * 0.78f + dampLP[0] * 0.22f;
+        dampLP[0] = outA * (1.0f - dampPoleA) + dampLP[0] * dampPoleA;
 
         // Spring B (32-stage dispersive allpass chain, slightly darker & longer tail)
         float springB = drive * 0.94f + dampLP[1] * 0.892f;
-        constexpr float coeffB = 0.72f;
+        const float coeffB = dispCoeffB;
         for (size_t s = 0; s < kDispStages; ++s)
         {
             const float z = dispStateB[s];
@@ -765,24 +812,27 @@ public:
         const float outB = delayBuf[1][delayIdx[1]];
         delayBuf[1][delayIdx[1]] = springB;
         if (++delayIdx[1] >= delayBuf[1].size()) delayIdx[1] = 0;
-        dampLP[1] = outB * 0.75f + dampLP[1] * 0.25f;
+        dampLP[1] = outB * (1.0f - dampPoleB) + dampLP[1] * dampPoleB;
 
         // Secondary tank body & cross-coupled spring shimmer
         float bodySum = 0.0f;
+        const float bodyAlpha = 1.0f - dampPoleBody;
         for (size_t i = 2; i < 4; ++i)
         {
             auto& buf = delayBuf[i];
             size_t& idx = delayIdx[i];
             const float delayed = buf[idx];
-            dampLP[i] = delayed * 0.72f + dampLP[i] * 0.28f;
+            dampLP[i] = delayed * bodyAlpha + dampLP[i] * dampPoleBody;
             buf[idx] = (outA + outB) * 0.22f + dampLP[i] * 0.82f;
             if (++idx >= buf.size()) idx = 0;
             bodySum += delayed;
         }
 
-        const float tankRaw = outA * 0.44f + outB * 0.40f + bodySum * 0.16f;
-        const float tankOut = tankTiltLPF.process(tankDripPeak.process(tankRaw));
-        return tankOut * (ret * 0.72f);
+        const float tankRaw   = outA * 0.44f + outB * 0.40f + bodySum * 0.16f;
+        const float tankOut   = tankTiltLPF.process(tankDripPeak.process(tankRaw));
+        // 120 Hz recovery coupling cap HPF (final DC & sub-mud guard)
+        const float tankClean = outDcHPF.process(tankOut);
+        return tankClean * (ret * 0.72f);
     }
 
     inline float process(float dry) noexcept
@@ -792,16 +842,21 @@ public:
 
 private:
     static constexpr size_t kDispStages = 32; // 32 + 32 = 64-stage dispersive physical spring tank
+    static constexpr double kDrvBias    = 0.16;
 
-    double fs = 48000.0;
+    double fs         = 48000.0;
+    double drvBiasOff = 0.1586485;
     CytomicSVF preHPF, tankDripPeak;
-    TptOnePole preLPF, tankTiltLPF;
+    TptOnePole preLPF, drvDcHPF, tankTiltLPF, outDcHPF;
+    AdaaTanh   driverSat;
     OnePoleSmooth sendSmooth, returnSmooth;
     std::array<std::vector<float>, 4> delayBuf;
     std::array<size_t, 4> delayIdx { 0, 0, 0, 0 };
     std::array<float, 4>  dampLP { 0.0f, 0.0f, 0.0f, 0.0f };
     std::array<float, kDispStages> dispStateA {};
     std::array<float, kDispStages> dispStateB {};
+    float dispCoeffA = 0.67f, dispCoeffB = 0.72f;
+    float dampPoleA = 0.22f, dampPoleB = 0.25f, dampPoleBody = 0.28f;
     bool wasActive = false;
 };
 
@@ -819,7 +874,7 @@ public:
         woodBody.prepare(fs);     woodBody.setTarget(CytomicSVF::Mode::Bell, 210.0, 1.05, 0.8, true);
         lowMidClean.prepare(fs);  lowMidClean.setTarget(CytomicSVF::Mode::Bell, 360.0, 1.20, -1.1, true);
 
-        // 2. Mic A: Dynamic Cap-Edge (Open EVM12L Upper-Mid Articulation — No 1.6..2.5 kHz Scoop!)
+        // 2. Mic A: Dynamic Cap-Edge (Open Upper-Mid Articulation + 24 dB/oct LPF)
         sm57Mid.prepare(fs);       sm57Mid.setTarget(CytomicSVF::Mode::Bell, 1100.0, 0.85, 1.8, true);
         sm57BaffleDip.prepare(fs); sm57BaffleDip.setTarget(CytomicSVF::Mode::Bell, 1550.0, 3.40, -0.5, true);
         sm57Pres.prepare(fs);      sm57Pres.setTarget(CytomicSVF::Mode::Bell, 2500.0, 1.00, 3.1, true);
@@ -848,10 +903,15 @@ public:
         excAtk = static_cast<float>(std::exp(-1.0 / (0.010 * fs)));
         excRel = static_cast<float>(std::exp(-1.0 / (0.080 * fs)));
 
-        // Studio Console Transformer Mic Preamp (Neve/API style iron weight + silky 10.5 kHz air)
+        // Precompute pure ADAA-1 DC-bias offsets & unity small-signal normalization
+        coneBiasOff = std::tanh(kConeBias);
+        coneNorm    = 1.0 / (kConeDrive * (1.0 - coneBiasOff * coneBiasOff));
+        ironBiasOff = std::tanh(kIronBias);
+        ironNorm    = 1.0 / (1.0 - ironBiasOff * ironBiasOff);
+
+        // Studio Console Transformer Mic Preamp (Iron Low-End Saturation, NO post-LPF 10 kHz fizz boost)
         consoleIronLPF.prepare(fs, 145.0, false);
         consoleWeight.prepare(fs); consoleWeight.setTarget(CytomicSVF::Mode::Bell, 110.0, 0.85, 0.55, true);
-        consoleAir.prepare(fs);    consoleAir.setTarget(CytomicSVF::Mode::HighShelf, 10200.0, 0.65, 1.15, true);
         consoleDcHPF.prepare(fs, 8.0, true);
 
         thermAtk = static_cast<float>(std::exp(-1.0 / (0.350 * fs)));
@@ -877,7 +937,7 @@ public:
         r121Prox.reset(); r121Warm.reset(); r121Lpf1.reset(); r121Lpf2.reset();
         bleedLPF.reset(); floorLPF.reset(); coneLfLPF.reset();
         coneBreakupLPF.reset(); coneBreakupHPF.reset();
-        consoleIronLPF.reset(); consoleWeight.reset(); consoleAir.reset(); consoleDcHPF.reset();
+        consoleIronLPF.reset(); consoleWeight.reset(); consoleDcHPF.reset();
         adaaConeMid.reset(); adaaConsoleIron.reset();
 
         erBuf.fill(0.0f);
@@ -897,7 +957,7 @@ public:
         r121Prox.sanitize(); r121Warm.sanitize(); r121Lpf1.sanitize(); r121Lpf2.sanitize();
         bleedLPF.sanitize(); floorLPF.sanitize(); coneLfLPF.sanitize();
         coneBreakupLPF.sanitize(); coneBreakupHPF.sanitize();
-        consoleIronLPF.sanitize(); consoleWeight.sanitize(); consoleAir.sanitize(); consoleDcHPF.sanitize();
+        consoleIronLPF.sanitize(); consoleWeight.sanitize(); consoleDcHPF.sanitize();
         thermalEnv   = flushDenormalF(thermalEnv);
         excursionEnv = flushDenormalF(excursionEnv);
         leState      = flushDenormal(leState);
@@ -905,25 +965,32 @@ public:
 
     inline float process(float x) noexcept
     {
-        const float energy = x * x;
+        if (!std::isfinite(x))
+            return 0.0f;
+
+        const float energy = std::min(4.0f, x * x);
         const float tCoeff = (energy > thermalEnv) ? thermAtk : thermRel;
         thermalEnv = tCoeff * thermalEnv + (1.0f - tCoeff) * energy;
         const float coneIn = x / (1.0f + std::min(0.14f, thermalEnv * 0.12f));
 
         // Excursion envelope for dynamic Voice-Coil Inductance (Le) modulation
         const float absCone = std::fabs(coneIn);
-        excursionEnv = ((absCone > excursionEnv) ? excAtk : excRel) * excursionEnv
-                     + (1.0f - ((absCone > excursionEnv) ? excAtk : excRel)) * absCone;
+        const float excC    = (absCone > excursionEnv) ? excAtk : excRel;
+        excursionEnv = excC * excursionEnv + (1.0f - excC) * absCone;
 
-        const float lf = coneLfLPF.process(coneIn);
-        const float hf = coneIn - lf;
-        const float mechOut = (lf / (1.0f + 0.035f * lf * lf)) + hf;
+        // Monotonic Sub-165 Hz Duffing suspension nonlinearity (zero wavefolding)
+        const float lf    = coneLfLPF.process(coneIn);
+        const float hf    = coneIn - lf;
+        const float lf2   = lf * lf;
+        const float lfSat = lf - 0.075f * lf * lf2 / (1.0f + 0.6f * lf2);
+        const float mechOut = lfSat + hf;
 
-        // 1.8..3.2 kHz Midrange Paper Cone Breakup ("Cone Cry") — organic harmonic bloom when pushed
+        // 1.8..3.2 kHz Midrange Paper Cone Breakup: Pure 1x ADAA-1 DC-biased saturation (no aliasing / no wavefolding)
         const float midBand = coneBreakupHPF.process(coneBreakupLPF.process(mechOut));
-        const double midDrv = static_cast<double>(midBand) * 0.72;
-        const float midHarm = adaaConeMid.process(midDrv + 0.075 * midDrv * midDrv) * (1.0f / 0.72f) - midBand;
-        float spk = (mechOut + midHarm * 0.18f + 0.015f * mechOut * mechOut) / (1.0f + 0.025f * std::fabs(mechOut));
+        const double midDrv = static_cast<double>(midBand) * kConeDrive;
+        const double midSat = (static_cast<double>(adaaConeMid.process(midDrv + kConeBias)) - coneBiasOff) * coneNorm;
+        const float midHarm = static_cast<float>(midSat) - midBand;
+        float spk = mechOut + midHarm * 0.18f;
 
         // Dynamic Voice-Coil Inductance (Le) HF rounding under heavy speaker excursion
         const double leMod = std::clamp(static_cast<double>(excursionEnv) * 0.22, 0.0, 1.0);
@@ -971,23 +1038,26 @@ public:
 
         float micMix = (direct - (tBaf * 0.032f) + adjBleed + floorBounce) * 0.92f;
 
-        // Studio Console Transformer Mic Preamp (Neve/API Iron Low-End Saturation + Silky 10.2 kHz Air)
+        // Pure 1x ADAA-1 DC-biased Console Transformer Mic Preamp (Iron Low-End Saturation)
         const float ironLow  = consoleIronLPF.process(micMix);
         const float ironHigh = micMix - ironLow;
         constexpr double kIronHead = 2.4;
         const double iu = static_cast<double>(ironLow) / kIronHead;
-        const float ironSat = static_cast<float>(kIronHead) * adaaConsoleIron.process(iu + 0.042 * iu * iu);
+        const float ironSat = static_cast<float>(
+            (kIronHead * ironNorm) * (static_cast<double>(adaaConsoleIron.process(iu + kIronBias)) - ironBiasOff));
         float consoleOut = ironSat + ironHigh;
         consoleOut = consoleWeight.process(consoleOut);
-        consoleOut = consoleAir.process(consoleOut);
         return consoleDcHPF.process(consoleOut);
     }
 
 private:
-    static constexpr size_t kBufSize      = 1024;
+    static constexpr size_t kBufSize      = 2048;
     static constexpr size_t kBufMask      = kBufSize - 1;
     static constexpr size_t kPhaseBufSize = 64;
     static constexpr size_t kPhaseBufMask = kPhaseBufSize - 1;
+    static constexpr double kConeDrive    = 0.85;
+    static constexpr double kConeBias     = 0.18;
+    static constexpr double kIronBias     = 0.09;
 
     inline float readErTap(float delaySamples) const noexcept
     {
@@ -1012,8 +1082,11 @@ private:
     CytomicSVF r121Prox, r121Warm, r121Lpf1, r121Lpf2;
     TptOnePole bleedLPF, floorLPF, coneLfLPF;
     TptOnePole coneBreakupLPF, coneBreakupHPF, consoleIronLPF, consoleDcHPF;
-    CytomicSVF consoleWeight, consoleAir;
+    CytomicSVF consoleWeight;
     AdaaTanh   adaaConeMid, adaaConsoleIron;
+
+    double coneBiasOff = 0.1780809, coneNorm = 1.215007;
+    double ironBiasOff = 0.0897578, ironNorm = 1.008122;
 
     std::array<float, kBufSize>      erBuf {};
     std::array<float, kPhaseBufSize> r121DelayBuf {};
@@ -1268,7 +1341,7 @@ public:
 
         const float targetFetMix    = p.fetOn ? 1.0f : 0.0f;
         const float targetFetDrive  = 1.0f + p.fetGain * 0.34f;
-        const float targetVolGain   = 0.05f + 3.65f * std::pow(v, 2.35f);
+        const float targetVolGain   = 3.70f * std::pow(v, 2.35f);
         const float targetShineMix  = p.shine ? 1.0f : 0.0f;
         const float targetApolloMix = p.apollo ? 1.0f : 0.0f;
         const float targetMode6L6   = (p.powerMode == 2) ? 1.0f : 0.0f;
@@ -1560,7 +1633,7 @@ public:
         scrAtk = static_cast<float>(std::exp(-1.0 / (0.004  * fs)));
         scrRel = static_cast<float>(std::exp(-1.0 / (0.060  * fs)));
 
-        jaRateScale = std::clamp(fs / 192000.0, 0.20, 2.0);
+        jaRelaxAlpha = 1.0 - std::exp(-1.0 / std::max(1.0, 0.000113 * fs));
         jaLeakCoeff = std::exp(-1.0 / (0.065 * fs));
 
         const double wRip = 2.0 * kPi * 120.0 / fs; // 120 Hz Full-Wave Rectifier Ripple
@@ -1615,7 +1688,7 @@ public:
     {
         const int mode = std::clamp(p.powerMode, 0, 2);
         const float m = std::clamp(p.master * 0.1f, 0.0f, 1.0f);
-        const float targetMstGain = 0.05f + 3.85f * std::pow(m, 2.00f);
+        const float targetMstGain = 3.90f * std::pow(m, 2.00f);
         const float targetUlW     = (mode == 0) ? 1.0f : 0.0f;
         const float target6L6W    = (mode == 2) ? 1.0f : 0.0f;
 
@@ -1780,7 +1853,7 @@ public:
         const double mAn     = static_cast<double>(adaaOtFlux.process(H + 0.16 * static_cast<double>(otMirr)));
         const double dir     = (dH >= 0.0) ? 1.0 : -1.0;
         const double deltaM  = mAn - static_cast<double>(otMirr);
-        const double pinStep = std::min(0.85, std::fabs(dH) * 6.5 * jaRateScale + 0.045 / jaRateScale);
+        const double pinStep = std::min(0.85, std::fabs(dH) * 6.5 + jaRelaxAlpha);
         const double dmIrr   = (dir * deltaM > 0.0) ? (deltaM * pinStep) : (deltaM * 0.08 * pinStep);
         otMirr = static_cast<float>(std::clamp((static_cast<double>(otMirr) + dmIrr) * jaLeakCoeff, -1.35, 1.35));
 
@@ -1798,7 +1871,7 @@ public:
 
 private:
     double fs            = 192000.0;
-    double jaRateScale   = 1.0;
+    double jaRelaxAlpha  = 0.045;
     double jaLeakCoeff   = 0.9999;
     bool   forceUpdate   = true;
     float  lastPresence  = -1.0f;
@@ -2025,13 +2098,20 @@ private:
             const float* inL = buffer.getReadPointer(0, startSample);
             const float* inR = buffer.getReadPointer(1, startSample);
             for (int i = 0; i < numSamples; ++i)
-                monoPtr[i] = 0.5f * (inL[i] + inR[i]) * inputTrimGain.getNextValue();
+            {
+                const float sL = std::isfinite(inL[i]) ? inL[i] : 0.0f;
+                const float sR = std::isfinite(inR[i]) ? inR[i] : 0.0f;
+                monoPtr[i] = 0.5f * (sL + sR) * inputTrimGain.getNextValue();
+            }
         }
         else if (numInCh >= 1 && buffer.getNumChannels() >= 1)
         {
             const float* in0 = buffer.getReadPointer(0, startSample);
             for (int i = 0; i < numSamples; ++i)
-                monoPtr[i] = in0[i] * inputTrimGain.getNextValue();
+            {
+                const float s0 = std::isfinite(in0[i]) ? in0[i] : 0.0f;
+                monoPtr[i] = s0 * inputTrimGain.getNextValue();
+            }
         }
         else
         {
